@@ -21,7 +21,7 @@ const Index = () => {
     <div className="min-h-screen flex flex-col bg-gradient-hero selection:bg-primary/20 selection:text-primary">
       <Seo
         title="VeriFact — AI Fake News & Deepfake Detection"
-        description="Verify text, images, video, audio and URLs with forensic AI. Detect fake news, deepfakes and manipulated media in seconds."
+        description="Verify text, images, video, audio, URLs, and QR codes with forensic AI. Detect fake news, deepfakes, and manipulated media in seconds."
         path="/"
       />
       <AppHeader />

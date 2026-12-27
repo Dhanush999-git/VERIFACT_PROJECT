@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { FileText, Image, Video, Link2, Mic, BookOpen, FileCheck2, ArrowUpRight, Sparkles } from "lucide-react";
+import { FileText, Image, Video, Link2, Mic, BookOpen, QrCode, ArrowUpRight, Sparkles } from "lucide-react";
 import { Link } from "react-router-dom";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { type AnalysisMode } from "@/contexts/AnalysisContext";
@@ -60,13 +60,13 @@ export const ModeSelector = ({ onSelectMode }: ModeSelectorProps) => {
       glow: "rgba(16, 185, 129, 0.18)",
     },
     {
-      id: "document" as const,
-      icon: FileCheck2,
-      title: "Document Verification",
-      badge: "OCR & Signature Audit",
-      description: "Detect forged PDFs, font substitutions, tampered stamps & metadata anomalies",
-      accent: "from-indigo-500/25 to-blue-500/15 text-indigo-400 border-indigo-500/30",
-      glow: "rgba(99, 102, 241, 0.18)",
+      id: "qr" as const,
+      icon: QrCode,
+      title: "QR Code Verification",
+      badge: "Matrix & Scam Guard",
+      description: "Detect phishing QR traps, malicious redirects, payment frauds & physical overlay tampering",
+      accent: "from-rose-500/25 to-amber-500/15 text-rose-400 border-rose-500/30",
+      glow: "rgba(244, 63, 94, 0.18)",
     },
   ];
 

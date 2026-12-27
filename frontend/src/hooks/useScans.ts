@@ -6,7 +6,7 @@ import { apiFetch } from "@/lib/api";
 export interface Scan {
   id: string;
   user_id: string;
-  scan_type: "image" | "text" | "video" | "url" | "audio" | "document" | "qr";
+  scan_type: "image" | "text" | "video" | "url" | "audio" | "qr";
   input_label: string | null;
   file_path: string | null;
   verdict: string | null;
@@ -21,9 +21,8 @@ export function useScans() {
   const { user, token, authProvider } = useAuth();
   const queryClient = useQueryClient();
 
-  // The existing backend only accepts tokens signed by its local JWT_SECRET.
-  // Supabase OAuth access tokens are not validated by the unchanged Express backend.
-  const isBackendTokenCompatible = Boolean(token && authProvider === "local");
+  // All authenticated users with a token can save and retrieve their scans
+  const isBackendTokenCompatible = Boolean(token && user?.id);
 
   const scansQuery = useQuery({
     queryKey: ["scans", user?.id],
@@ -104,11 +103,33 @@ export function useScans() {
     },
   });
 
+  const deleteScan = useMutation({
+    mutationFn: async (scanId: string) => {
+      const res = await apiFetch(`/api/scans/${encodeURIComponent(scanId)}`, {
+        method: "DELETE",
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        throw new Error(err?.error || "Failed to delete scan");
+      }
+      return scanId;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["scans", user?.id],
+      });
+    },
+  });
+
   return {
     scans: scansQuery.data ?? [],
     isLoading: isBackendTokenCompatible ? scansQuery.isLoading : false,
     error: isBackendTokenCompatible ? scansQuery.error : null,
     saveScan,
+    deleteScan,
     isBackendTokenCompatible,
   };
 }

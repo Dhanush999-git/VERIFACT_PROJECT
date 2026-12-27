@@ -63,11 +63,11 @@ npm run dev
 
 ---
 
-## 🛠 Features & Verification Modules
+## 🛠 Features & Verification Modules (Exactly 6 Supported Modalities)
 
 1. 📄 **Text Fake-News Detection**: Real-time claim extraction & web evidence verification.
 2. 🖼 **Image Deepfake Analysis**: FFT spectral radial spectrum, PRNU noise residual & EXIF signals.
-3. 🎥 **Video Deepfake Check**: Temporal frame sampling, facial blink/expression analysis & lip-sync audit.
+3. 🎥 **Video Deepfake Check**: Temporal frame sampling, VideoMAE deepfake detection & lip-sync audit.
 4. 🎙 **Audio Forensic Analysis**: Voice clone detection, spectral discontinuity check & speech synthesis scoring.
-5. 📜 **Document Verification**: OCR text extraction, font consistency, PDF metadata & digital stamp verification.
-6. 🌐 **URL Fact-Checking**: Domain WHOIS age, SSL certificate trust & Safe Browsing threat assessment.
+5. 🌐 **URL Fact-Checking**: Domain WHOIS age, SSL certificate trust, SSRF defense & threat assessment.
+6. 📱 **QR Code Verification**: QR matrix decoding, scam destination analysis & physical overlay tampering detection.

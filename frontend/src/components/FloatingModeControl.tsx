@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { ArrowLeft, FileText, Image as ImageIcon, Video, Mic, Link2, FileCheck2, ChevronDown } from "lucide-react";
+import { ArrowLeft, FileText, Image as ImageIcon, Video, Mic, Link2, QrCode, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AnalysisMode } from "@/contexts/AnalysisContext";
 import { cn } from "@/lib/utils";
@@ -18,7 +18,7 @@ const MODES: { id: AnalysisMode; label: string; icon: LucideIcon }[] = [
   { id: "video", label: "Video", icon: Video },
   { id: "audio", label: "Audio", icon: Mic },
   { id: "url", label: "URL", icon: Link2 },
-  { id: "document", label: "Document", icon: FileCheck2 },
+  { id: "qr", label: "QR Code", icon: QrCode },
 ];
 
 export const FloatingModeControl: React.FC<FloatingModeControlProps> = ({

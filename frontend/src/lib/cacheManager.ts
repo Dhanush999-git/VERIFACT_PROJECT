@@ -13,7 +13,7 @@ interface CacheEntry<T = unknown> {
 
 const MEMORY_CACHE_LIMIT = 50;
 const memoryCache = new Map<string, CacheEntry>();
-const LOCAL_STORAGE_KEY = "verifact_scan_cache_v2";
+const LOCAL_STORAGE_KEY = "verifact_scan_cache_v3";
 
 /**
  * Computes a fast SHA-256 hash string for string data, array buffer, or base64 data URL.
@@ -50,9 +50,21 @@ export async function computeContentHash(input: string | ArrayBuffer): Promise<s
 export function getCachedResult<T>(hash: string, mode: string): T | null {
   const key = `${mode}:${hash}`;
 
+  // Invalidate contradictory or corrupt QR entries
+  const isValidEntry = (d: unknown): boolean => {
+    if (!d || typeof d !== 'object') return false;
+    const obj = d as Record<string, unknown>;
+    if (mode === 'qr' && Number(obj.securityScore) >= 80 && obj.verdict === 'Suspicious Content') return false;
+    return true;
+  };
+
   // 1. Check memory cache
   if (memoryCache.has(key)) {
     const entry = memoryCache.get(key)!;
+    if (!isValidEntry(entry.data)) {
+      memoryCache.delete(key);
+      return null;
+    }
     // Move to end (most recently used)
     memoryCache.delete(key);
     memoryCache.set(key, entry);

@@ -4,7 +4,18 @@ import torch
 from sentence_transformers import SentenceTransformer, util
 
 
+from pathlib import Path
+from huggingface_hub import try_to_load_from_cache
+
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+
+
+def _resolve_model_source() -> str:
+    """Use the local cached snapshot when available to prevent network stalls."""
+    cached_config = try_to_load_from_cache(MODEL_NAME, "config.json")
+    if cached_config:
+        return str(Path(cached_config).parent)
+    return MODEL_NAME
 
 
 class EvidenceSelector:
@@ -25,8 +36,10 @@ class EvidenceSelector:
 
         print(f"Device: {self.device}")
 
+        model_source = _resolve_model_source()
+
         self.model = SentenceTransformer(
-            MODEL_NAME,
+            model_source,
             device=self.device
         )
 

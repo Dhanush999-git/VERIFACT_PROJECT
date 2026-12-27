@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { FileText, Image as ImageIcon, Video as VideoIcon, Mic, Link2, Menu, FileCheck2, QrCode, type LucideIcon } from "lucide-react";
+import { FileText, Image as ImageIcon, Video as VideoIcon, Mic, Link2, Menu, QrCode, type LucideIcon } from "lucide-react";
 import { TextVerification } from "./TextVerification";
 import { ImageVerification } from "./ImageVerification";
 import { VideoVerification } from "./VideoVerification";
 import { UrlVerification } from "./UrlVerification";
 import { AudioVerification } from "./AudioVerification";
-import { DocumentVerification } from "./DocumentVerification";
 import { QrVerification } from "./QrVerification";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -18,7 +17,6 @@ const NAV: { id: AnalysisMode; label: string; icon: LucideIcon; title: string; s
   { id: "video", label: "Video", icon: VideoIcon, title: "Video Deepfake Analysis", subtitle: "Identify deepfake videos and manipulation patterns" },
   { id: "audio", label: "Audio", icon: Mic,       title: "Audio Forensic Analysis",  subtitle: "Detect AI-generated voice, voice cloning, splicing and tampering" },
   { id: "url",   label: "URL",   icon: Link2,    title: "URL Fact-Checking",        subtitle: "Verify website credibility and content authenticity" },
-  { id: "document", label: "Document", icon: FileCheck2, title: "Document Verification", subtitle: "Verify PDFs, DOCX and scanned documents for forgery, tampering & AI generation" },
   { id: "qr", label: "QR Code", icon: QrCode, title: "QR Code Analysis & Scam Protection", subtitle: "Detect phishing QR codes, fake UPI payment traps, physical sticker overlays & malicious redirects" },
 ];
 
@@ -115,9 +113,6 @@ useEffect(() => {
               </div>
               <div className={active === "url" ? "block" : "hidden"}>
                 <UrlVerification />
-              </div>
-              <div className={active === "document" ? "block" : "hidden"}>
-                <DocumentVerification />
               </div>
               <div className={active === "qr" ? "block" : "hidden"}>
                 <QrVerification />

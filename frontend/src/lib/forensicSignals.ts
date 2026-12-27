@@ -75,6 +75,7 @@ function toGray(img: ImageData): Float32Array {
 }
 
 function downscale(image: HTMLImageElement): { gray: Float32Array; w: number; h: number } | null {
+  if (!image.naturalWidth || !image.naturalHeight) return null;
   const longEdge = Math.max(image.naturalWidth, image.naturalHeight);
   const scale = Math.min(1, TARGET_SIZE / longEdge);
   const w = Math.max(32, Math.round(image.naturalWidth * scale));
@@ -309,12 +310,26 @@ function patchAnalysis(gray: Float32Array, residual: Float32Array, w: number, h:
 /* ── public API ─────────────────────────────── */
 export async function analyzeImageForensics(dataUrl: string): Promise<ForensicBundle | null> {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: ForensicBundle | null) => {
+      if (!settled) {
+        settled = true;
+        resolve(result);
+      }
+    };
+
+    const timer = setTimeout(() => finish(null), 3000);
+
     const img = new Image();
-    img.crossOrigin = "anonymous";
+    if (!dataUrl.startsWith("data:") && !dataUrl.startsWith("blob:")) {
+      img.crossOrigin = "anonymous";
+    }
+
     img.onload = () => {
+      clearTimeout(timer);
       try {
         const ds = downscale(img);
-        if (!ds) return resolve(null);
+        if (!ds) return finish(null);
         const { gray, w, h } = ds;
         const edges = computeEdges(gray, w, h);
         const spectral = radialSpectrum(gray, w, h);
@@ -328,7 +343,7 @@ export async function analyzeImageForensics(dataUrl: string): Promise<ForensicBu
           edges.signals.softnessScore * 0.15 +
           patch.manipulationScore * 0.2
         );
-        resolve({
+        finish({
           spectral,
           noise: noise.signals,
           patch,
@@ -337,10 +352,13 @@ export async function analyzeImageForensics(dataUrl: string): Promise<ForensicBu
         });
       } catch (e) {
         console.warn("forensicSignals failed:", e);
-        resolve(null);
+        finish(null);
       }
     };
-    img.onerror = () => resolve(null);
+    img.onerror = () => {
+      clearTimeout(timer);
+      finish(null);
+    };
     img.src = dataUrl;
   });
 }

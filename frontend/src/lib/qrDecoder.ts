@@ -112,25 +112,45 @@ export async function decodeQrImage(imageSource: HTMLImageElement | HTMLCanvasEl
 function analyzePhysicalTampering(imgData: ImageData, _location: unknown): Omit<PhysicalQrAnalysis, "hasQr" | "rawText"> {
   const { data, width, height } = imgData;
 
-  // Measure variance of noise in border regions (sticker overlays usually have distinct border edge/shadow)
+  // 1. Check if the image is a clean digital graphic (high proportion of near-binary pixels)
+  let binaryCount = 0;
+  let totalSamples = 0;
   let borderVarianceSum = 0;
-  let sampleCount = 0;
+  let borderSampleCount = 0;
 
-  for (let y = 10; y < height - 10; y += 8) {
-    for (let x = 10; x < width - 10; x += 8) {
+  for (let y = 8; y < height - 8; y += 8) {
+    for (let x = 8; x < width - 8; x += 8) {
+      const idx = (y * width + x) * 4;
+      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      totalSamples++;
+      if (lum < 40 || lum > 215) {
+        binaryCount++;
+      }
       if (x < width * 0.1 || x > width * 0.9 || y < height * 0.1 || y > height * 0.9) {
-        const idx = (y * width + x) * 4;
-        const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
         borderVarianceSum += lum;
-        sampleCount++;
+        borderSampleCount++;
       }
     }
   }
 
-  const avgLum = sampleCount ? borderVarianceSum / sampleCount : 128;
+  const isDigital = totalSamples > 0 && (binaryCount / totalSamples) > 0.82;
+
+  // Digital QR codes or clean screenshots are software-rendered and cannot have physical sticker overlays
+  if (isDigital) {
+    return {
+      isStickerOverlay: false,
+      overlayConfidence: 0,
+      tamperReason: undefined,
+      alignmentConsistency: 98,
+      boundaryNoiseStd: 0,
+    };
+  }
+
+  // 2. For real-world camera photos, evaluate border luminance deviation
+  const avgLum = borderSampleCount ? borderVarianceSum / borderSampleCount : 128;
   let devSum = 0;
-  for (let y = 10; y < height - 10; y += 8) {
-    for (let x = 10; x < width - 10; x += 8) {
+  for (let y = 8; y < height - 8; y += 8) {
+    for (let x = 8; x < width - 8; x += 8) {
       if (x < width * 0.1 || x > width * 0.9 || y < height * 0.1 || y > height * 0.9) {
         const idx = (y * width + x) * 4;
         const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
@@ -139,19 +159,17 @@ function analyzePhysicalTampering(imgData: ImageData, _location: unknown): Omit<
     }
   }
 
-  const boundaryStd = Math.sqrt(sampleCount ? devSum / sampleCount : 0);
-
-  // Sticker replacement indicators: high boundary noise std + asymmetric quiet zone
-  const isSticker = boundaryStd > 45;
-  const overlayConf = Math.min(95, Math.round((boundaryStd / 60) * 100));
+  const boundaryStd = Math.sqrt(borderSampleCount ? devSum / borderSampleCount : 0);
+  const isSticker = boundaryStd > 135;
+  const overlayConf = isSticker ? Math.min(80, Math.round((boundaryStd / 160) * 100)) : 0;
 
   return {
     isStickerOverlay: isSticker,
-    overlayConfidence: isSticker ? overlayConf : 10,
+    overlayConfidence: overlayConf,
     tamperReason: isSticker
       ? "Abnormal boundary shadow variance detected around QR pattern — possible physical sticker placed over original QR."
       : undefined,
-    alignmentConsistency: Math.max(60, Math.round(100 - boundaryStd * 0.5)),
+    alignmentConsistency: Math.min(98, Math.max(70, Math.round(100 - boundaryStd * 0.25))),
     boundaryNoiseStd: +boundaryStd.toFixed(1),
   };
 }

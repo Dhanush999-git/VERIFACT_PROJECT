@@ -1,4 +1,4 @@
-﻿import { Link } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { ShieldCheck, Sparkles, BookOpen, LayoutDashboard, User } from "lucide-react";
 
 export const AppFooter = () => {
@@ -25,7 +25,7 @@ export const AppFooter = () => {
             </Link>
 
             <p className="text-xs sm:text-sm text-muted-foreground max-w-md leading-relaxed">
-              Multi-layer forensic AI platform detecting deepfakes, synthetic media, manipulated documents, and misinformation with verifiable model provenance.
+              Multi-layer forensic AI platform detecting deepfakes, synthetic media, deceptive URLs, and misinformation with verifiable model provenance.
             </p>
 
             <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full glass-panel border border-border/50 text-[11px] font-mono text-muted-foreground">
@@ -109,8 +109,8 @@ export const AppFooter = () => {
                 <span>URL Domain Threat Intel</span>
               </li>
               <li className="flex items-center gap-1.5">
-                <span className="h-1.5 w-1.5 rounded-full bg-indigo-500" />
-                <span>Document Forgery Audit</span>
+                <span className="h-1.5 w-1.5 rounded-full bg-purple-500" />
+                <span>QR Code Security & Integrity</span>
               </li>
             </ul>
           </div>

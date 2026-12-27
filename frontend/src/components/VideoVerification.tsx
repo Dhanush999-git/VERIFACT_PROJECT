@@ -153,7 +153,9 @@ export const VideoVerification = () => {
   const handleVideoUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    e.target.value = "";
     if (!file.type.startsWith("video/")) { toast.error("Please upload a video file"); return; }
+    clearAnalysis("video");
     const reader = new FileReader();
     reader.onload = (ev) => {
       const src = ev.target?.result as string;
@@ -163,7 +165,7 @@ export const VideoVerification = () => {
       runAnalysis(file, src);
     };
     reader.readAsDataURL(file);
-  }, [runAnalysis]);
+  }, [clearAnalysis, runAnalysis]);
 
   /* ── Share / PDF ───────────────────────────── */
   const buildScanForReport = (): Scan | null => {
@@ -251,6 +253,7 @@ export const VideoVerification = () => {
                     onClick={(e) => {
                       e.stopPropagation();
                       clearAnalysis("video"); setLocalVideo(null); setVideoFile(null); setAudioSignals(null);
+                      if (fileInputRef.current) fileInputRef.current.value = "";
                     }}
                   >
                     Remove Video

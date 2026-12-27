@@ -7,13 +7,27 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Loader2, ShieldCheck, Mail, Lock, User as UserIcon, ArrowRight } from "lucide-react";
+import { Loader2, ShieldCheck, Mail, Lock, User as UserIcon, ArrowRight, KeyRound, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Seo } from "@/components/Seo";
 import { apiFetch } from "@/lib/api";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  getStoredGoogleClientId,
+  resolveGoogleClientId,
+  setStoredGoogleClientId,
+  triggerGoogleOAuthPopup,
+} from "@/lib/googleAuth";
 
 const emailSchema = z.string().trim().email({ message: "Enter a valid email" }).max(255);
 const passwordSchema = z
@@ -42,6 +56,8 @@ const Auth = () => {
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [googleModalOpen, setGoogleModalOpen] = useState(false);
+  const [customClientId, setCustomClientId] = useState(getStoredGoogleClientId());
 
   const nextParam = new URLSearchParams(location.search).get("next");
   const safeNext = nextParam && /^\/(?!\/)/.test(nextParam) ? nextParam : null;
@@ -49,6 +65,15 @@ const Auth = () => {
     safeNext ||
     (location.state as { from?: { pathname: string } } | null)?.from?.pathname ||
     "/";
+
+  // Preload and resolve Google Client ID on mount
+  useEffect(() => {
+    resolveGoogleClientId().then((id) => {
+      if (id) {
+        setCustomClientId(id);
+      }
+    });
+  }, []);
 
   // Preserve the intended destination across full-page OAuth redirects.
   useEffect(() => {
@@ -158,23 +183,70 @@ const Auth = () => {
   };
 
   const handleGoogle = async () => {
+    let clientId = getStoredGoogleClientId() || customClientId;
+    if (!clientId) {
+      clientId = await resolveGoogleClientId();
+      if (clientId) setCustomClientId(clientId);
+    }
+    if (!clientId) {
+      setGoogleModalOpen(true);
+      return;
+    }
+
     setBusy(true);
     try {
-      const destination = safeNext || (from && from !== "/auth" ? from : null);
-      if (destination) {
-        sessionStorage.setItem("verifact_post_auth_next", destination);
+      const oauthResult = await triggerGoogleOAuthPopup(clientId);
+      if (!oauthResult?.access_token) {
+        throw new Error("No authorization token received from Google.");
       }
-      const { error } = await supabase.auth.signInWithOAuth({
-        provider: "google",
-        options: {
-          redirectTo: `${window.location.origin}/auth`,
+
+      const response = await apiFetch("/api/auth/google", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
         },
+        body: JSON.stringify({
+          access_token: oauthResult.access_token,
+        }),
       });
-      if (error) throw error;
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || "Google authentication failed.");
+      }
+
+      setSession(data.user, data.token);
+      toast.success(`Welcome, ${data.user.display_name}!`);
+      navigate(from, { replace: true });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Google sign-in failed");
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("cancelled") || msg.includes("closed")) {
+        toast.info("Google Sign-In was cancelled.");
+      } else if (msg.includes("invalid_client") || msg.includes("Client ID") || msg.includes("origin_mismatch")) {
+        toast.error("Google Client ID configuration error. Please verify your Client ID and Authorized Origins.");
+        setGoogleModalOpen(true);
+      } else {
+        toast.error(msg || "Google Sign-In failed.");
+      }
+    } finally {
       setBusy(false);
     }
+  };
+
+  const handleSaveClientIdAndContinue = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanId = customClientId.trim();
+    if (!cleanId) {
+      toast.error("Please enter a valid Google Client ID");
+      return;
+    }
+    setStoredGoogleClientId(cleanId);
+    setGoogleModalOpen(false);
+    toast.success("Google Client ID saved. Initiating sign-in...");
+    setTimeout(() => {
+      handleGoogle();
+    }, 250);
   };
 
   return (
@@ -339,6 +411,79 @@ const Auth = () => {
           </p>
         </motion.div>
       </div>
+
+      {/* Google Client ID Configuration Modal */}
+      <Dialog open={googleModalOpen} onOpenChange={setGoogleModalOpen}>
+        <DialogContent className="sm:max-w-md glass-panel bg-card/95 backdrop-blur-2xl border-border/50">
+          <DialogHeader>
+            <div className="flex items-center gap-2 mb-1">
+              <div className="p-2 rounded-xl bg-primary/10 text-primary">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <DialogTitle className="text-lg font-bold">Configure Google Sign-In</DialogTitle>
+            </div>
+            <DialogDescription className="text-xs text-muted-foreground leading-relaxed">
+              VeriFact connects directly to Google Cloud OAuth without third-party proxies.
+              Enter your Google OAuth Client ID to authenticate directly with Google.
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleSaveClientIdAndContinue} className="space-y-4 pt-2">
+            <div className="space-y-2">
+              <Label htmlFor="googleClientIdInput" className="text-xs font-semibold">
+                Google Web Client ID
+              </Label>
+              <Input
+                id="googleClientIdInput"
+                placeholder="xxxxxx-xxxxxxxxxxxxxxxx.apps.googleusercontent.com"
+                value={customClientId}
+                onChange={(e) => setCustomClientId(e.target.value)}
+                className="font-mono text-xs glass-panel"
+                required
+              />
+            </div>
+
+            <div className="p-3 rounded-xl bg-muted/40 border border-border/40 text-[11px] text-muted-foreground space-y-1.5">
+              <div className="font-semibold text-foreground flex items-center justify-between">
+                <span>Quick Setup (Google Cloud Console):</span>
+                <a
+                  href="https://console.cloud.google.com/apis/credentials"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-primary hover:underline flex items-center gap-1 font-normal text-[10px]"
+                >
+                  Open Credentials <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+              <ol className="list-decimal list-inside space-y-1">
+                <li>Create an <strong>OAuth 2.0 Client ID</strong> (Application type: <strong>Web application</strong>).</li>
+                <li>Add <strong>Authorized JavaScript origins</strong>:
+                  <div className="mt-1 flex flex-wrap gap-1 font-mono text-[10px]">
+                    <span className="px-1.5 py-0.5 rounded bg-muted text-foreground">http://localhost:8080</span>
+                    <span className="px-1.5 py-0.5 rounded bg-muted text-foreground">http://localhost:8081</span>
+                    <span className="px-1.5 py-0.5 rounded bg-muted text-foreground">http://localhost:5173</span>
+                  </div>
+                </li>
+                <li>Copy the generated Client ID and paste it above.</li>
+              </ol>
+            </div>
+
+            <DialogFooter className="flex gap-2 sm:justify-end">
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setGoogleModalOpen(false)}
+                className="text-xs"
+              >
+                Cancel
+              </Button>
+              <Button type="submit" className="bg-gradient-primary text-xs font-semibold">
+                Save & Continue with Google
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

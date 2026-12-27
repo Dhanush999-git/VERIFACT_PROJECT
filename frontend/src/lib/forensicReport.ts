@@ -56,10 +56,11 @@ function kv(doc: jsPDF, y: number, k: string, v: string, pageW: number) {
 }
 
 function verdictColor(category?: string): [number, number, number] {
-  if (category === "authentic") return [34, 168, 90];
-  if (category === "suspicious") return [240, 160, 30];
-  if (category === "manipulated" || category === "fake") return [220, 50, 60];
-  return [120, 120, 120];
+  const cat = (category || "").toLowerCase();
+  if (cat === "authentic" || cat === "credible" || cat === "safe" || cat === "real") return [34, 168, 90];
+  if (cat === "suspicious" || cat === "questionable" || cat === "edited" || cat === "medium risk") return [240, 160, 30];
+  if (cat === "manipulated" || cat === "fake" || cat === "misinformation" || cat === "critical" || cat === "high risk" || cat === "phishing") return [220, 50, 60];
+  return [100, 110, 130];
 }
 
 function ensureSpace(doc: jsPDF, y: number, needed: number, pageW: number, pageH: number) {
@@ -72,6 +73,48 @@ function ensureSpace(doc: jsPDF, y: number, needed: number, pageW: number, pageH
   return y;
 }
 
+function fmtDuration(sec?: unknown): string {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  const m = Math.floor(n / 60);
+  const s = Math.floor(n % 60).toString().padStart(2, "0");
+  return `${m}:${s} (${n.toFixed(1)}s)`;
+}
+
+function drawScoreBar(
+  doc: jsPDF,
+  y: number,
+  label: string,
+  val: number,
+  pageW: number,
+  invertColors = false
+) {
+  const roundedVal = Math.max(0, Math.min(100, Math.round(val)));
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(9);
+  doc.setTextColor(60);
+  doc.text(label, 17, y);
+
+  const barX = 85;
+  const barW = pageW - 118;
+  doc.setFillColor(235, 238, 245);
+  doc.roundedRect(barX, y - 3.5, barW, 4, 1, 1, "F");
+
+  const fillW = (roundedVal / 100) * barW;
+  let rgb: [number, number, number];
+  if (invertColors) {
+    rgb = roundedVal >= 70 ? [34, 168, 90] : roundedVal >= 40 ? [240, 160, 30] : [220, 50, 60];
+  } else {
+    rgb = roundedVal >= 70 ? [220, 50, 60] : roundedVal >= 40 ? [240, 160, 30] : [34, 168, 90];
+  }
+
+  doc.setFillColor(...rgb);
+  doc.roundedRect(barX, y - 3.5, fillW, 4, 1, 1, "F");
+  doc.setTextColor(40);
+  doc.text(`${roundedVal}%`, pageW - 17, y, { align: "right" });
+  return y + 7;
+}
+
 export function generateForensicReport(scan: Scan) {
   const doc = new jsPDF({ unit: "mm", format: "a4" });
   const pageW = doc.internal.pageSize.getWidth();
@@ -81,129 +124,526 @@ export function generateForensicReport(scan: Scan) {
 
   // Title block
   let y = 42;
+  const scanType = scan.scan_type || "verification";
   doc.setTextColor(20);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(18);
-  doc.text(`${scan.scan_type.toUpperCase()} ANALYSIS`, 14, y);
+  doc.text(`${scanType.toUpperCase()} FORENSIC REPORT`, 14, y);
   y += 7;
   doc.setFont("helvetica", "normal");
   doc.setFontSize(10);
   doc.setTextColor(100);
-  doc.text(scan.input_label || `${scan.scan_type} scan`, 14, y);
+  doc.text(scan.input_label || `${scanType} scan`, 14, y);
   y += 10;
 
-  // Verdict pill
+  // Verdict pill & score metric
   const details = (scan.details ?? {}) as DynamicRecord;
   const cat = typeof details.category === "string" ? details.category : undefined;
   const [r, g, b] = verdictColor(cat);
-  doc.setFillColor(r, g, b);
-  doc.roundedRect(14, y, 70, 14, 3, 3, "F");
-  doc.setTextColor(255, 255, 255);
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(11);
-  doc.text((scan.verdict || "Unknown").toUpperCase(), 49, y + 9, { align: "center" });
+  const verdictText = (scan.verdict || details.verdictTag || details.verdict || "UNVERIFIED").toString().toUpperCase();
 
-  // Confidence ring (textual)
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(10);
+  const verdictWidth = doc.getTextWidth(verdictText);
+  const pillW = Math.max(70, Math.min(pageW - 85, verdictWidth + 14));
+
+  doc.setFillColor(r, g, b);
+  doc.roundedRect(14, y, pillW, 14, 3, 3, "F");
+  doc.setTextColor(255, 255, 255);
+  doc.text(verdictText, 14 + pillW / 2, y + 9, { align: "center" });
+
+  const confValue = scan.confidence != null ? Math.round(Number(scan.confidence)) : null;
   doc.setTextColor(20);
-  doc.setFontSize(28);
-  doc.text(`${scan.confidence ?? 0}%`, pageW - 30, y + 11, { align: "right" });
+  doc.setFontSize(26);
+  doc.text(confValue != null ? `${confValue}%` : "—", pageW - 20, y + 10, { align: "right" });
   doc.setFontSize(8);
   doc.setTextColor(120);
-  doc.text("Confidence", pageW - 30, y + 16, { align: "right" });
+
+  const metricLabel = scanType === "url"
+    ? (cat === "misinformation" ? "Risk Level" : "Credibility Score")
+    : scanType === "audio"
+      ? (cat === "fake" ? "Spoof Confidence" : "Acoustic Confidence")
+      : "Confidence";
+  doc.text(metricLabel, pageW - 20, y + 15, { align: "right" });
 
   y += 24;
 
   // Metadata section
   y = sectionTitle(doc, y, "Scan metadata");
-  y = kv(doc, y, "Scan ID", scan.id, pageW);
-  y = kv(doc, y, "Type", scan.scan_type, pageW);
-  y = kv(doc, y, "Source", scan.source_type || "—", pageW);
-  y = kv(doc, y, "Created", new Date(scan.created_at).toLocaleString(), pageW);
+  y = kv(doc, y, "Scan ID", scan.id || "N/A", pageW);
+  y = kv(doc, y, "Verification Type", scanType.toUpperCase(), pageW);
+  y = kv(doc, y, "Input / Target", scan.input_label || "—", pageW);
+  y = kv(doc, y, "Analyzed At", scan.created_at ? new Date(scan.created_at).toLocaleString() : new Date().toLocaleString(), pageW);
+
+  // Audio metadata extras
+  if (scanType === "audio") {
+    if (details.durationSec || details.duration_seconds) {
+      y = kv(doc, y, "Audio Duration", fmtDuration(details.durationSec || details.duration_seconds), pageW);
+    }
+    if (details.model || details.model_version) {
+      y = kv(doc, y, "Neural Backbone", String(details.model || details.model_version || "Wav2Vec2 Stage 2"), pageW);
+    }
+    if (details.windowsAnalyzed || details.windows_analyzed) {
+      y = kv(doc, y, "Windows Analyzed", String(details.windowsAnalyzed || details.windows_analyzed), pageW);
+    }
+    if (details.speakerCount) {
+      y = kv(doc, y, "Speaker Count", String(details.speakerCount), pageW);
+    }
+    if (details.language) {
+      y = kv(doc, y, "Language", String(details.language), pageW);
+    }
+  }
+
+  // URL metadata extras
+  if (scanType === "url") {
+    if (details.hostname) {
+      y = kv(doc, y, "Target Hostname", String(details.hostname), pageW);
+    }
+    if (details.source) {
+      y = kv(doc, y, "Inspection Engine", String(details.source), pageW);
+    }
+  }
+
   y += 4;
 
-  // Summary / analysis
-  if (details.analysis || details.aiExplanation) {
+  // Summary / analysis explanation
+  const explanation = details.aiExplanation || details.analysis || details.message || details.plainExplanation;
+  if (explanation && typeof explanation === "string") {
     y = ensureSpace(doc, y, 30, pageW, pageH);
     y = sectionTitle(doc, y, "Forensic summary");
     doc.setFont("helvetica", "normal");
-    doc.setFontSize(10);
+    doc.setFontSize(9.5);
     doc.setTextColor(40);
-    const text = String(details.aiExplanation || details.analysis);
-    const lines = doc.splitTextToSize(text, pageW - 28);
+    const lines = doc.splitTextToSize(explanation, pageW - 28);
     lines.forEach((ln: string) => {
-      y = ensureSpace(doc, y, 6, pageW, pageH);
+      y = ensureSpace(doc, y, 5.5, pageW, pageH);
       doc.text(ln, 17, y);
-      y += 5;
+      y += 4.8;
     });
     y += 4;
   }
 
-  // Detection scores
-  const rawScores = details.detectionScores || details.scores;
-  const scores: Record<string, number> | undefined =
-    rawScores && typeof rawScores === "object"
-      ? (rawScores as Record<string, number>)
-      : undefined;
-  if (scores && Object.keys(scores).length) {
-    y = ensureSpace(doc, y, 12 + Object.keys(scores).length * 9, pageW, pageH);
-    y = sectionTitle(doc, y, "Detection scores");
-    Object.entries(scores).forEach(([k, v]) => {
-      const val = typeof v === "number" ? Math.round(v) : 0;
+  // ==========================================
+  // AUDIO SPECIFIC SECTIONS
+  // ==========================================
+  if (scanType === "audio") {
+    // 1. Acoustic / Speech Probabilities
+    const probs = (details.probabilities ?? {}) as Record<string, unknown>;
+    const bonafideProb = typeof details.bonafide_probability === "number" ? details.bonafide_probability : probs.real;
+    const spoofProb = typeof details.spoof_probability === "number" ? details.spoof_probability : probs.aiGenerated;
+
+    const hasProbs = typeof bonafideProb === "number" || typeof spoofProb === "number";
+    if (hasProbs) {
+      y = ensureSpace(doc, y, 40, pageW, pageH);
+      y = sectionTitle(doc, y, "Speech synthesis & spoof probabilities");
+
+      if (typeof bonafideProb === "number") {
+        y = drawScoreBar(doc, y, "Real / Bonafide Voice", Number(bonafideProb), pageW, true);
+      }
+      if (typeof spoofProb === "number") {
+        y = drawScoreBar(doc, y, "AI Generated / Spoof Voice", Number(spoofProb), pageW, false);
+      }
+      if (typeof probs.voiceCloned === "number" && probs.voiceCloned > 0) {
+        y = drawScoreBar(doc, y, "Voice Cloned Likelihood", Number(probs.voiceCloned), pageW, false);
+      }
+      if (typeof probs.manipulated === "number" && probs.manipulated > 0) {
+        y = drawScoreBar(doc, y, "Manipulated / Spliced Speech", Number(probs.manipulated), pageW, false);
+      }
+      if (typeof probs.editedSpeech === "number" && probs.editedSpeech > 0) {
+        y = drawScoreBar(doc, y, "Edited Speech Discontinuity", Number(probs.editedSpeech), pageW, false);
+      }
+      if (typeof probs.suspicious === "number" && probs.suspicious > 0) {
+        y = drawScoreBar(doc, y, "Acoustic Suspicion Score", Number(probs.suspicious), pageW, false);
+      }
+      y += 3;
+    }
+
+    // 2. Audio Forensic Indicators
+    const forensicScores = details.forensicScores as Record<string, number> | undefined;
+    if (forensicScores && typeof forensicScores === "object" && Object.keys(forensicScores).length > 0) {
+      y = ensureSpace(doc, y, 14 + Object.keys(forensicScores).length * 8, pageW, pageH);
+      y = sectionTitle(doc, y, "Audio forensic indicators");
+      Object.entries(forensicScores).forEach(([k, v]) => {
+        if (typeof v === "number") {
+          const label = k.replace(/([A-Z])/g, " $1").replace(/^./, (c) => c.toUpperCase());
+          y = drawScoreBar(doc, y, label, v, pageW, false);
+        }
+      });
+      y += 3;
+    }
+
+    // 3. Tampering & Splicing Events
+    const tamperingEvents = Array.isArray(details.tamperingEvents) ? (details.tamperingEvents as DynamicRecord[]) : [];
+    if (tamperingEvents.length > 0) {
+      y = ensureSpace(doc, y, 20 + tamperingEvents.length * 10, pageW, pageH);
+      y = sectionTitle(doc, y, "Detected tampering & splicing events");
+      tamperingEvents.forEach((ev, idx) => {
+        y = ensureSpace(doc, y, 9, pageW, pageH);
+        const timeSec = Number(ev.timestampSec || 0);
+        const formattedTime = fmtDuration(timeSec);
+        const typeStr = String(ev.type || "Tampering").toUpperCase();
+        const sevStr = String(ev.severity || "medium").toUpperCase();
+        const noteStr = String(ev.note || "");
+
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.5);
+        const [tr, tg, tb] = sevStr === "HIGH" ? [220, 50, 60] : sevStr === "MEDIUM" ? [240, 160, 30] : [100, 110, 130];
+        doc.setTextColor(tr, tg, tb);
+        doc.text(`[${formattedTime}] ${typeStr} (${sevStr})`, 17, y);
+
+        if (noteStr) {
+          doc.setFont("helvetica", "normal");
+          doc.setTextColor(50);
+          const noteLines = doc.splitTextToSize(noteStr, pageW - 75);
+          doc.text(noteLines, 70, y);
+          y += Math.max(5, noteLines.length * 4.5);
+        } else {
+          y += 5;
+        }
+      });
+      y += 3;
+    }
+
+    // 4. Speech-to-Text Transcript & Spoken Content Verification
+    if (details.transcript && typeof details.transcript === "string") {
+      y = ensureSpace(doc, y, 26, pageW, pageH);
+      y = sectionTitle(doc, y, "Audio transcript (Speech-to-Text)");
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.5);
+      doc.setTextColor(50);
+      const tLines = doc.splitTextToSize(`"${details.transcript.slice(0, 800)}"`, pageW - 28);
+      tLines.forEach((tLine: string) => {
+        y = ensureSpace(doc, y, 4.5, pageW, pageH);
+        doc.text(tLine, 17, y);
+        y += 4;
+      });
+      y += 3;
+    }
+
+    const transcriptFakeNews = details.transcriptFakeNews as DynamicRecord | undefined;
+    if (transcriptFakeNews && transcriptFakeNews.verdict && transcriptFakeNews.verdict !== "N/A") {
+      y = ensureSpace(doc, y, 18, pageW, pageH);
+      y = sectionTitle(doc, y, "Spoken content fact-check");
+      y = kv(doc, y, "Spoken Content Verdict", String(transcriptFakeNews.verdict), pageW);
+      if (transcriptFakeNews.summary) {
+        y = kv(doc, y, "Content Assessment", String(transcriptFakeNews.summary), pageW);
+      }
+      y += 3;
+    }
+
+    // 5. Reasons
+    const audioReasons = Array.isArray(details.reasons) ? details.reasons : [];
+    if (audioReasons.length > 0) {
+      y = ensureSpace(doc, y, 14 + audioReasons.length * 6, pageW, pageH);
+      y = sectionTitle(doc, y, "Acoustic detection notes");
+      audioReasons.forEach((r) => {
+        y = ensureSpace(doc, y, 5.5, pageW, pageH);
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.5);
+        doc.setTextColor(50);
+        doc.text(`• ${String(r)}`, 17, y);
+        y += 5;
+      });
+      y += 3;
+    }
+  }
+
+  // ==========================================
+  // URL SPECIFIC SECTIONS
+  // ==========================================
+  if (scanType === "url") {
+    // 1. Domain Intelligence & WHOIS
+    const domainInfo = details.domainInfo as DynamicRecord | undefined;
+    if (domainInfo && typeof domainInfo === "object") {
+      y = ensureSpace(doc, y, 32, pageW, pageH);
+      y = sectionTitle(doc, y, "Domain intelligence & protocol audit");
+      y = kv(doc, y, "Domain Age", String(domainInfo.age || "—"), pageW);
+      y = kv(doc, y, "Registrar", String(domainInfo.registrar || "—"), pageW);
+      const sslStatus = domainInfo.sslValid === true
+        ? "Valid TLS/HTTPS (Encrypted)"
+        : domainInfo.sslValid === false
+          ? "Invalid / Insecure (HTTP)"
+          : "Unverified / Unknown";
+      y = kv(doc, y, "SSL Protocol", sslStatus, pageW);
+      y = kv(doc, y, "Certificate Authority", String(domainInfo.sslIssuer || "—"), pageW);
+      y += 3;
+    }
+
+    // 2. Security Scores
+    const securityScores = details.securityScores as Record<string, number> | undefined;
+    if (securityScores && typeof securityScores === "object") {
+      y = ensureSpace(doc, y, 38, pageW, pageH);
+      y = sectionTitle(doc, y, "Security threat & risk indicators");
+      if (typeof securityScores.phishingRisk === "number") {
+        y = drawScoreBar(doc, y, "Phishing Risk", securityScores.phishingRisk, pageW, false);
+      }
+      if (typeof securityScores.malwareSuspicion === "number") {
+        y = drawScoreBar(doc, y, "Malware Suspicion", securityScores.malwareSuspicion, pageW, false);
+      }
+      if (typeof securityScores.sslTrust === "number") {
+        y = drawScoreBar(doc, y, "SSL / Transport Trust", securityScores.sslTrust, pageW, true);
+      }
+      if (typeof securityScores.domainAgeTrust === "number") {
+        y = drawScoreBar(doc, y, "Domain Age Trust", securityScores.domainAgeTrust, pageW, true);
+      }
+      y += 3;
+    }
+
+    // 3. Credibility Scores
+    const credScores = details.credibilityScores as Record<string, number> | undefined;
+    if (credScores && typeof credScores === "object") {
+      y = ensureSpace(doc, y, 38, pageW, pageH);
+      y = sectionTitle(doc, y, "Source credibility & reputation");
+      if (typeof credScores.sourceCredibility === "number") {
+        y = drawScoreBar(doc, y, "Source Credibility", credScores.sourceCredibility, pageW, true);
+      }
+      if (typeof credScores.factVerification === "number") {
+        y = drawScoreBar(doc, y, "Fact Verification History", credScores.factVerification, pageW, true);
+      }
+      if (typeof credScores.domainReputation === "number") {
+        y = drawScoreBar(doc, y, "Domain Reputation", credScores.domainReputation, pageW, true);
+      }
+      if (typeof credScores.citationQuality === "number") {
+        y = drawScoreBar(doc, y, "Citation Quality", credScores.citationQuality, pageW, true);
+      }
+      y += 3;
+    }
+
+    // 4. Safe Browsing Alert
+    const safeBrowsing = Array.isArray(details.safeBrowsingThreats) ? details.safeBrowsingThreats : [];
+    if (safeBrowsing.length > 0) {
+      y = ensureSpace(doc, y, 22, pageW, pageH);
+      y = sectionTitle(doc, y, "Security threat alert (Safe Browsing)");
+      doc.setFillColor(254, 242, 242);
+      doc.rect(14, y - 4, pageW - 28, 10, "F");
+      doc.setTextColor(220, 50, 60);
       doc.setFont("helvetica", "bold");
       doc.setFontSize(9);
-      doc.setTextColor(60);
-      doc.text(k.replace(/([A-Z])/g, " $1").replace(/^./, (c) => c.toUpperCase()), 17, y);
-      // bar
-      const barX = 80, barW = pageW - 110;
-      doc.setFillColor(235, 238, 245);
-      doc.roundedRect(barX, y - 3.5, barW, 4, 1, 1, "F");
-      const fillW = (Math.max(0, Math.min(100, val)) / 100) * barW;
-      const [br, bg, bb] = val > 70 ? [220, 50, 60] : val > 40 ? [240, 160, 30] : [34, 168, 90];
-      doc.setFillColor(br, bg, bb);
-      doc.roundedRect(barX, y - 3.5, fillW, 4, 1, 1, "F");
-      doc.setTextColor(40);
-      doc.text(`${val}%`, pageW - 17, y, { align: "right" });
-      y += 7;
-    });
-    y += 4;
+      doc.text(`THREAT DETECTED: ${safeBrowsing.join(", ")}`, 17, y + 2);
+      y += 12;
+    }
+
+    // 5. Risk Flags
+    const riskFlags = Array.isArray(details.riskFlags) ? (details.riskFlags as DynamicRecord[]) : [];
+    if (riskFlags.length > 0) {
+      y = ensureSpace(doc, y, 14 + riskFlags.length * 6, pageW, pageH);
+      y = sectionTitle(doc, y, "Detected risk flags");
+      riskFlags.forEach((rf) => {
+        y = ensureSpace(doc, y, 6, pageW, pageH);
+        const flagText = String(rf.flag || rf.name || rf);
+        const sev = String(rf.severity || "medium").toUpperCase();
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.5);
+        const [fr, fg, fb] = sev === "CRITICAL" || sev === "HIGH" ? [220, 50, 60] : [240, 160, 30];
+        doc.setTextColor(fr, fg, fb);
+        doc.text(`• [${sev}]`, 17, y);
+        doc.setTextColor(40);
+        doc.text(flagText, 35, y);
+        y += 5.5;
+      });
+      y += 3;
+    }
+
+    // 6. Reasons / Findings
+    const urlReasons = Array.isArray(details.reasons) ? details.reasons : [];
+    if (urlReasons.length > 0) {
+      y = ensureSpace(doc, y, 14 + urlReasons.length * 6, pageW, pageH);
+      y = sectionTitle(doc, y, "URL analysis findings");
+      urlReasons.forEach((r) => {
+        y = ensureSpace(doc, y, 5.5, pageW, pageH);
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.5);
+        doc.setTextColor(50);
+        doc.text(`• ${String(r)}`, 17, y);
+        y += 5;
+      });
+      y += 3;
+    }
   }
 
-  // Effects / propaganda techniques / risk flags
-  const effects = (scan.effects as unknown[] | undefined) ||
-    (Array.isArray(details.effects) ? details.effects : undefined) ||
-    (Array.isArray(details.propaganda) ? details.propaganda : undefined) ||
-    (Array.isArray(details.riskFlags) ? details.riskFlags : undefined);
-  if (Array.isArray(effects) && effects.length) {
-    y = ensureSpace(doc, y, 14 + effects.length * 7, pageW, pageH);
-    y = sectionTitle(doc, y, "Detected indicators");
-    effects.forEach((e) => {
-      const effect = typeof e === "object" && e !== null ? e as DynamicRecord : {};
-      const name = effect.name || effect.technique || effect.label || String(e);
-      const sev = effect.severity || effect.level || "";
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(9);
-      doc.setTextColor(40);
-      doc.text(`• ${name}${sev ? `  (${sev})` : ""}`, 17, y);
-      y += 6;
-      y = ensureSpace(doc, y, 6, pageW, pageH);
-    });
-    y += 4;
+  // ==========================================
+  // IMAGE / VIDEO / QR DETECTION SCORES
+  // ==========================================
+  if (scanType !== "audio" && scanType !== "url") {
+    const rawScores = details.detectionScores || details.scores;
+    const scores: Record<string, number> | undefined =
+      rawScores && typeof rawScores === "object"
+        ? (rawScores as Record<string, number>)
+        : undefined;
+    if (scores && Object.keys(scores).length) {
+      y = ensureSpace(doc, y, 12 + Object.keys(scores).length * 9, pageW, pageH);
+      y = sectionTitle(doc, y, "Detection scores");
+      Object.entries(scores).forEach(([k, v]) => {
+        const val = typeof v === "number" ? Math.round(v) : 0;
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(9);
+        doc.setTextColor(60);
+        doc.text(k.replace(/([A-Z])/g, " $1").replace(/^./, (c) => c.toUpperCase()), 17, y);
+        // bar
+        const barX = 80, barW = pageW - 110;
+        doc.setFillColor(235, 238, 245);
+        doc.roundedRect(barX, y - 3.5, barW, 4, 1, 1, "F");
+        const fillW = (Math.max(0, Math.min(100, val)) / 100) * barW;
+        const [br, bg, bb] = val > 70 ? [220, 50, 60] : val > 40 ? [240, 160, 30] : [34, 168, 90];
+        doc.setFillColor(br, bg, bb);
+        doc.roundedRect(barX, y - 3.5, fillW, 4, 1, 1, "F");
+        doc.setTextColor(40);
+        doc.text(`${val}%`, pageW - 17, y, { align: "right" });
+        y += 7;
+      });
+      y += 4;
+    }
   }
 
-  // Disclaimer
-  y = ensureSpace(doc, y, 24, pageW, pageH);
-  y = sectionTitle(doc, y, "Disclaimer");
+  // ==========================================
+  // TEXT SCAN CLAIMS & CITATIONS
+  // ==========================================
+  const claims = Array.isArray(details.claims) ? (details.claims as DynamicRecord[]) : undefined;
+  if (claims && claims.length > 0) {
+    y = ensureSpace(doc, y, 20, pageW, pageH);
+    y = sectionTitle(doc, y, "Evaluated factual claims & evidence");
+
+    claims.forEach((claim, idx) => {
+      const claimText = String(claim.claim || `Claim #${idx + 1}`);
+      const verdict = String(claim.verdict || "UNVERIFIED").toUpperCase();
+      const conf = typeof claim.confidence === "number" ? Math.round(claim.confidence * 100) : 0;
+      const reason = String(claim.reason || "");
+
+      y = ensureSpace(doc, y, 24, pageW, pageH);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(10);
+      doc.setTextColor(30);
+      doc.text(`[Claim ${claim.id || idx + 1}] "${claimText}"`, 17, y);
+
+      // verdict badge
+      const [cr, cg, cb] = verdict === "REAL" ? [34, 168, 90] : verdict === "FAKE" ? [220, 50, 60] : [240, 160, 30];
+      doc.setFillColor(cr, cg, cb);
+      doc.roundedRect(pageW - 48, y - 4, 34, 5.5, 1.5, 1.5, "F");
+      doc.setTextColor(255, 255, 255);
+      doc.setFontSize(7.5);
+      doc.text(`${verdict} (${conf}%)`, pageW - 31, y - 0.2, { align: "center" });
+
+      y += 5.5;
+
+      if (reason) {
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.5);
+        doc.setTextColor(70);
+        const reasonLines = doc.splitTextToSize(`Assessment: ${reason}`, pageW - 34);
+        reasonLines.forEach((rLine: string) => {
+          y = ensureSpace(doc, y, 4.5, pageW, pageH);
+          doc.text(rLine, 19, y);
+          y += 4;
+        });
+      }
+
+      // Supporting citations
+      const supEv = Array.isArray(claim.supporting_evidence) ? (claim.supporting_evidence as DynamicRecord[]) : [];
+      if (supEv.length > 0) {
+        const topSup = supEv[0];
+        const citeText = `• Supporting source: ${topSup.source || "News Source"}${topSup.title ? ` - "${topSup.title}"` : ""}`;
+        doc.setFont("helvetica", "italic");
+        doc.setFontSize(8);
+        doc.setTextColor(34, 130, 70);
+        const citeLines = doc.splitTextToSize(citeText, pageW - 36);
+        citeLines.forEach((cLine: string) => {
+          y = ensureSpace(doc, y, 4, pageW, pageH);
+          doc.text(cLine, 21, y);
+          y += 3.8;
+        });
+        if (topSup.url) {
+          doc.setFont("helvetica", "normal");
+          doc.setTextColor(33, 70, 200);
+          y = ensureSpace(doc, y, 4, pageW, pageH);
+          doc.text(String(topSup.url).slice(0, 85), 23, y);
+          y += 4;
+        }
+      }
+
+      // Refuting citations
+      const refEv = Array.isArray(claim.refuting_evidence) ? (claim.refuting_evidence as DynamicRecord[]) : [];
+      if (refEv.length > 0) {
+        const topRef = refEv[0];
+        const citeText = `• Contradicting source: ${topRef.source || "News Source"}${topRef.title ? ` - "${topRef.title}"` : ""}`;
+        doc.setFont("helvetica", "italic");
+        doc.setFontSize(8);
+        doc.setTextColor(180, 40, 40);
+        const citeLines = doc.splitTextToSize(citeText, pageW - 36);
+        citeLines.forEach((cLine: string) => {
+          y = ensureSpace(doc, y, 4, pageW, pageH);
+          doc.text(cLine, 21, y);
+          y += 3.8;
+        });
+        if (topRef.url) {
+          doc.setFont("helvetica", "normal");
+          doc.setTextColor(33, 70, 200);
+          y = ensureSpace(doc, y, 4, pageW, pageH);
+          doc.text(String(topRef.url).slice(0, 85), 23, y);
+          y += 4;
+        }
+      }
+
+      y += 2.5;
+    });
+    y += 3;
+  }
+
+  // Secondary ML Classifier prediction (Text)
+  const classifier = details.classifier as DynamicRecord | undefined;
+  if (classifier && typeof classifier === "object") {
+    y = ensureSpace(doc, y, 22, pageW, pageH);
+    y = sectionTitle(doc, y, "Secondary linguistic prediction (ML)");
+    y = kv(doc, y, "Model", String(classifier.model || "GhostFaith/distilbert-fakenews"), pageW);
+    y = kv(doc, y, "Stylistic Label", String(classifier.label || "—"), pageW);
+    y = kv(doc, y, "Model Note", "Secondary signal; does not override external evidence-based verdicts.", pageW);
+    y += 3;
+  }
+
+  // Effects / propaganda techniques / risk flags for Image/Video
+  if (scanType !== "audio" && scanType !== "url") {
+    const effects = (scan.effects as unknown[] | undefined) ||
+      (Array.isArray(details.effects) ? details.effects : undefined) ||
+      (Array.isArray(details.propaganda) ? details.propaganda : undefined) ||
+      (Array.isArray(details.riskFlags) ? details.riskFlags : undefined);
+    if (Array.isArray(effects) && effects.length) {
+      y = ensureSpace(doc, y, 14 + effects.length * 7, pageW, pageH);
+      y = sectionTitle(doc, y, "Detected indicators");
+      effects.forEach((e) => {
+        const effect = typeof e === "object" && e !== null ? e as DynamicRecord : {};
+        const name = effect.name || effect.technique || effect.label || String(e);
+        const sev = effect.severity || effect.level || "";
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(9);
+        doc.setTextColor(40);
+        doc.text(`• ${name}${sev ? `  (${sev})` : ""}`, 17, y);
+        y += 6;
+        y = ensureSpace(doc, y, 6, pageW, pageH);
+      });
+      y += 4;
+    }
+  }
+
+  // Specialized Disclaimers & Uncertainty Warnings
+  y = ensureSpace(doc, y, 28, pageW, pageH);
+  y = sectionTitle(doc, y, "Forensic disclaimer & limitations");
   doc.setFont("helvetica", "italic");
   doc.setFontSize(8);
   doc.setTextColor(110);
-  const disc = doc.splitTextToSize(
-    "This report is generated by AI-assisted forensic models and should be treated as supporting evidence, not as a definitive judgement. Always verify critical claims through independent sources and human expertise.",
-    pageW - 28,
-  );
+
+  let disclaimerText = "This report is generated by AI-assisted forensic models and should be treated as supporting evidence, not as a definitive judgement. Always verify critical claims through independent sources and human expertise.";
+
+  if (scanType === "audio") {
+    disclaimerText = "Audio forensic analysis models evaluate acoustic patterns, spectral discontinuity, and neural vocoder artifacts. While highly sensitive to known synthetic models, state-of-the-art voice cloning techniques, advanced post-filtering, or low-quality recording conditions can produce false negatives. Predictions represent probabilistic indicators and must never be treated as proven fact without corroborating forensic evidence.";
+  } else if (scanType === "url") {
+    disclaimerText = "URL verification assesses domain registration metadata, SSL/TLS certificates, reputation metrics, and known threat databases. A clean evaluation indicates that no known threats were detected at the time of analysis; it does NOT constitute an absolute guarantee of safety or truthfulness. Sophisticated phishing attacks and zero-day malicious infrastructure may not yet be indexed.";
+  }
+
+  const disc = doc.splitTextToSize(disclaimerText, pageW - 28);
   doc.text(disc, 17, y);
 
   setFooter(doc, pageW, pageH);
 
-  const fname = `verifact-${scan.scan_type}-${scan.id.slice(0, 8)}.pdf`;
+  const safeId = (scan.id || crypto.randomUUID().slice(0, 8)).replace(/[^a-zA-Z0-9_-]/g, "");
+  const fname = `verifact-${scanType}-${safeId.slice(0, 8)}.pdf`;
   doc.save(fname);
 }

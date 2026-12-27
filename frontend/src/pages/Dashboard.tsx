@@ -5,7 +5,7 @@ import { AppFooter } from "@/components/AppFooter";
 import { BackToTop } from "@/components/BackToTop";
 import { useAuth } from "@/contexts/AuthContext";
 import { useScans, type Scan } from "@/hooks/useScans";
-import { ShieldCheck, Sparkles, History, Image, FileText, Video, Globe, Mic, FileCheck2, AlertTriangle, Loader2, Download } from "lucide-react";
+import { ShieldCheck, Sparkles, History, Image, FileText, Video, Globe, Mic, QrCode, AlertTriangle, Loader2, Download, Trash2 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -74,18 +74,22 @@ const TYPE_ICON: Record<string, React.ReactNode> = {
   video: <Video className="h-4 w-4 text-sky-400" />,
   audio: <Mic className="h-4 w-4 text-amber-400" />,
   url: <Globe className="h-4 w-4 text-emerald-400" />,
-  document: <FileCheck2 className="h-4 w-4 text-indigo-400" />,
+  qr: <QrCode className="h-4 w-4 text-rose-400" />,
 };
 
 const VERDICT_CLS: Record<string, string> = {
   authentic: "text-success",
+  credible: "text-success",
   suspicious: "text-warning",
+  questionable: "text-warning",
   manipulated: "text-destructive",
+  fake: "text-destructive",
+  misinformation: "text-destructive",
 };
 
 const Dashboard = () => {
   const { profile } = useAuth();
-  const { scans, isLoading, error } = useScans();
+  const { scans, isLoading, error, deleteScan } = useScans();
   const name = profile?.display_name || profile?.email?.split("@")[0] || "there";
 
   const stats = useMemo(() => {
@@ -100,7 +104,7 @@ const Dashboard = () => {
       ? new Date(scans[0].created_at).toLocaleDateString()
       : "—";
 
-    const byType = { image: 0, text: 0, video: 0, audio: 0, url: 0, document: 0 };
+    const byType = { image: 0, text: 0, video: 0, audio: 0, url: 0, qr: 0 };
     scans.forEach(s => {
       const type = s.scan_type as keyof typeof byType;
       if (type in byType) byType[type]++;
@@ -142,7 +146,7 @@ const Dashboard = () => {
     { subject: "Video", value: stats.byType.video },
     { subject: "Audio", value: stats.byType.audio },
     { subject: "URLs", value: stats.byType.url },
-    { subject: "Docs", value: stats.byType.document },
+    { subject: "QR Codes", value: stats.byType.qr },
   ];
 
   return (
@@ -267,6 +271,22 @@ const Dashboard = () => {
                       aria-label="Download forensic PDF"
                     >
                       <Download className="h-4 w-4" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8 text-destructive/70 hover:text-destructive hover:bg-destructive/10"
+                      onClick={() => {
+                        if (window.confirm("Are you sure you want to delete this scan from your history?")) {
+                          deleteScan.mutate(scan.id, {
+                            onSuccess: () => toast.success("Scan deleted from history"),
+                            onError: (e) => toast.error(e.message),
+                          });
+                        }
+                      }}
+                      aria-label="Delete scan"
+                    >
+                      <Trash2 className="h-4 w-4" />
                     </Button>
                   </div>
                 </motion.div>

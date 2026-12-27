@@ -22,3 +22,14 @@ build/
 .idea/
 
 supabase/.temp/
+
+# Backups, patches, temp uploads, and oversized test videos (>100MB)
+backup-before-frontend-integration/
+backend/tmp/
+tests/video/samples/
+*.patch
+*.backup
+ml/api/app_old_backup.py.py
+analysis-context-diff.txt
+frontend-branch-changes.txt
+ml/tests/audio_detector_v4_source/results/

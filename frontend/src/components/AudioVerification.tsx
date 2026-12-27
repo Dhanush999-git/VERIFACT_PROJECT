@@ -7,12 +7,14 @@ import { Progress } from "@/components/ui/progress";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
   Upload, Loader2, Mic, ShieldCheck, ShieldAlert, AlertTriangle,
-  Sparkles, Waves, Activity, FileAudio, Play, Pause,
+  Sparkles, Waves, Activity, FileAudio, Play, Pause, Download, Share2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
 import type { SpeedMetrics } from "@/lib/analysisTypes";
+import type { Scan } from "@/hooks/useScans";
 import { ForensicErrorNotice } from "@/components/ui/ForensicErrorNotice";
+import { generateForensicReport } from "@/lib/forensicReport";
 
 interface ForensicScores {
   syntheticSpeech: number;
@@ -117,6 +119,7 @@ export const AudioVerification = () => {
       toast.error("Audio file too large. Max 25MB.");
       return;
     }
+    clearAnalysis("audio");
     setFile(f);
     if (audioUrl) URL.revokeObjectURL(audioUrl);
     setAudioUrl(URL.createObjectURL(f));
@@ -129,10 +132,67 @@ export const AudioVerification = () => {
     else { el.pause(); setIsPlaying(false); }
   };
 
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+
   const analyze = async () => {
     if (!file) { toast.error("Please upload an audio file first."); return; }
     const audioBase64 = await fileToBase64(file);
     runAudioAnalysis(audioBase64, file.type, file.name);
+  };
+
+  const buildScanForReport = (): Scan | null => {
+    if (!result || audioState.error) return null;
+    return {
+      id: crypto.randomUUID(),
+      user_id: user?.id ?? "anonymous",
+      scan_type: "audio",
+      input_label: file?.name || "Audio forensic scan",
+      file_path: null,
+      verdict: result.verdictTag || (result.category === "authentic" ? "REAL AUDIO" : "AI GENERATED VOICE"),
+      confidence: result.confidence,
+      source_type: "audio",
+      details: {
+        ...result,
+        filename: file?.name || "audio_recording",
+        aiExplanation: result.aiExplanation || "Audio forensic analysis completed.",
+      },
+      effects: [],
+      created_at: new Date().toISOString(),
+    } as Scan;
+  };
+
+  const handleDownloadReport = () => {
+    if (!result || audioState.error || isAnalyzing) {
+      toast.error("No valid completed audio verification result available to export.");
+      return;
+    }
+    try {
+      setIsGeneratingPdf(true);
+      const scan = buildScanForReport();
+      if (!scan) throw new Error("Could not construct report from current scan.");
+      generateForensicReport(scan);
+      toast.success("Audio forensic PDF report downloaded successfully.");
+    } catch (err) {
+      console.error("Audio PDF export failed:", err);
+      toast.error("Failed to generate audio report. Please try again.");
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
+
+  const handleShare = async () => {
+    if (!result) return;
+    const summary = `Verifact Audio Analysis: ${result.verdictTag} · Confidence ${result.confidence}% · Duration ${fmtTime(result.durationSec || 0)}`;
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: "Verifact Audio Analysis", text: summary });
+      } else {
+        await navigator.clipboard.writeText(summary);
+        toast.success("Summary copied to clipboard");
+      }
+    } catch {
+      /* user cancelled */
+    }
   };
 
   const v = result ? VERDICT_STYLES[result.verdictTag] : null;
@@ -178,16 +238,33 @@ export const AudioVerification = () => {
           </div>
         )}
 
-        <Button
-          onClick={analyze} disabled={!file || isAnalyzing}
-          className="w-full mt-4 btn-tactile bg-primary text-primary-foreground font-semibold text-xs py-2.5 rounded-xl"
-        >
-          {isAnalyzing ? (
-            <><Loader2 className="w-4 h-4 mr-2 animate-spin" /> Running voice forensic analysis…</>
-          ) : (
-            <><Waves className="w-4 h-4 mr-2" /> Analyze Audio Forensics</>
+        <div className="flex gap-2 mt-4">
+          <Button
+            onClick={analyze} disabled={!file || isAnalyzing}
+            className="flex-1 btn-tactile bg-primary text-primary-foreground font-semibold text-xs py-2.5 rounded-xl"
+          >
+            {isAnalyzing ? (
+              <><Loader2 className="w-4 h-4 mr-2 animate-spin" /> Running voice forensic analysis…</>
+            ) : (
+              <><Waves className="w-4 h-4 mr-2" /> {result ? "Re-analyze Audio" : "Analyze Audio Forensics"}</>
+            )}
+          </Button>
+          {(file || result) && !isAnalyzing && (
+            <Button
+              variant="outline"
+              onClick={() => {
+                clearAnalysis("audio");
+                setFile(null);
+                if (audioUrl) URL.revokeObjectURL(audioUrl);
+                setAudioUrl(null);
+                if (inputRef.current) inputRef.current.value = "";
+              }}
+              className="glass-panel text-xs py-2.5 rounded-xl px-4"
+            >
+              Clear
+            </Button>
           )}
-        </Button>
+        </div>
       </Card>
 
       {audioState.error && !isAnalyzing && (
@@ -198,7 +275,9 @@ export const AudioVerification = () => {
           onDismiss={() => {
             clearAnalysis("audio");
             setFile(null);
+            if (audioUrl) URL.revokeObjectURL(audioUrl);
             setAudioUrl(null);
+            if (inputRef.current) inputRef.current.value = "";
           }}
         />
       )}
@@ -243,7 +322,7 @@ export const AudioVerification = () => {
 
       {/* Result */}
       <AnimatePresence mode="wait">
-        {result && v && (
+        {result && !audioState.error && v && (
           <motion.div
             key="audio-result"
             initial={{ opacity: 0, y: 16 }}
@@ -252,19 +331,40 @@ export const AudioVerification = () => {
             transition={{ duration: 0.35 }}
             className="space-y-6"
           >
-            {/* Hero verdict */}
+            {/* Hero verdict & actions */}
             <Card className={`glass-panel p-6 ring-2 ${v.ring} bg-gradient-to-br ${v.gradient} animate-glass-ripple`}>
-              <div className="flex items-start gap-4">
-                <div className={`p-3 rounded-2xl bg-background/40 ${v.text}`}>{v.icon}</div>
-                <div className="flex-1">
-                  <div className="text-xs uppercase tracking-wider text-muted-foreground mb-1">Forensic verdict</div>
-                  <div className={`text-3xl font-bold ${v.text}`}>{result.verdictTag}</div>
-                  <div className="text-sm text-muted-foreground mt-1">
-                    Confidence: <span className={`font-semibold ${v.text}`}>{result.confidence}%</span>
-                    {result.durationSec ? ` · Duration: ${fmtTime(result.durationSec)}` : ""}
-                    {result.speakerCount ? ` · Speakers: ${result.speakerCount}` : ""}
-                    {result.language ? ` · Language: ${result.language}` : ""}
+              <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                <div className="flex items-start gap-4 flex-1">
+                  <div className={`p-3 rounded-2xl bg-background/40 ${v.text}`}>{v.icon}</div>
+                  <div className="flex-1">
+                    <div className="text-xs uppercase tracking-wider text-muted-foreground mb-1">Forensic verdict</div>
+                    <div className={`text-3xl font-bold ${v.text}`}>{result.verdictTag}</div>
+                    <div className="text-sm text-muted-foreground mt-1">
+                      Confidence: <span className={`font-semibold ${v.text}`}>{result.confidence}%</span>
+                      {result.durationSec ? ` · Duration: ${fmtTime(result.durationSec)}` : ""}
+                      {result.speakerCount ? ` · Speakers: ${result.speakerCount}` : ""}
+                      {result.language ? ` · Language: ${result.language}` : ""}
+                    </div>
                   </div>
+                </div>
+
+                {/* Action buttons */}
+                <div className="flex flex-col sm:flex-row md:flex-col gap-2 shrink-0">
+                  <Button
+                    onClick={handleDownloadReport}
+                    disabled={isGeneratingPdf || isAnalyzing}
+                    className="bg-gradient-primary font-semibold text-xs py-2.5 px-4 rounded-xl shadow-md"
+                    id="audio-download-report-btn"
+                  >
+                    {isGeneratingPdf ? (
+                      <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Generating PDF…</>
+                    ) : (
+                      <><Download className="mr-2 h-4 w-4" /> Download PDF Report</>
+                    )}
+                  </Button>
+                  <Button variant="outline" onClick={handleShare} className="glass-panel text-xs py-2.5 px-4 rounded-xl">
+                    <Share2 className="mr-2 h-4 w-4" /> Share
+                  </Button>
                 </div>
               </div>
             </Card>

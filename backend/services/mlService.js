@@ -22,6 +22,76 @@ async function parseResponse(response) {
   };
 }
 
+export async function classifyText(text) {
+  if (
+    typeof text !== "string" ||
+    !text.trim()
+  ) {
+    throw new Error("Text cannot be empty.");
+  }
+
+  const response = await fetch(
+    `${ML_API_URL}/verify/text/classify`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        text: text.trim(),
+      }),
+    }
+  );
+
+  const data = await parseResponse(response);
+
+  if (!response.ok) {
+    const message =
+      typeof data?.detail === "string"
+        ? data.detail
+        : "AI Fake News classification failed.";
+
+    throw new Error(message);
+  }
+
+  return data;
+}
+
+export async function factCheckText(text) {
+  if (
+    typeof text !== "string" ||
+    !text.trim()
+  ) {
+    throw new Error("Text cannot be empty.");
+  }
+
+  const response = await fetch(
+    `${ML_API_URL}/verify/text/factcheck`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        text: text.trim(),
+      }),
+    }
+  );
+
+  const data = await parseResponse(response);
+
+  if (!response.ok) {
+    const message =
+      typeof data?.detail === "string"
+        ? data.detail
+        : "Evidence-based fact checking failed.";
+
+    throw new Error(message);
+  }
+
+  return data;
+}
+
 export async function verifyText(text) {
   if (
     typeof text !== "string" ||

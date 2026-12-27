@@ -67,7 +67,7 @@ I can assist you with multi-layer forensic intelligence:
 - **Text & News Claims:** Fact-checking corroboration, propaganda classification, and bias scoring.
 - **Video Temporal Audits:** Frame-level GAN detection, facial boundary analysis, and lip-sync validation.
 - **Audio Forensics:** Voice clone detection and spectral voiceprint anomalies.
-- **URL & Document Verifications:** WHOIS domain age, threat intelligence, and PDF tampering detection.
+- **URL & QR Code Verifications:** Domain WHOIS age, threat intelligence, and QR matrix scam protection.
 
 Feel free to ask a specific question or paste a finding for forensic review!`;
 }

@@ -81,7 +81,9 @@ interface CompressionInfo {
 /* ── EXIF + compression helpers ────────────── */
 async function extractExif(file: File): Promise<ExifInfo> {
   try {
-    const raw = await exifr.parse(file, true);
+    const rawPromise = exifr.parse(file, true);
+    const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000));
+    const raw = await Promise.race([rawPromise, timeoutPromise]);
     if (!raw) return {};
     return {
       make: raw.Make, model: raw.Model, software: raw.Software,
@@ -140,16 +142,7 @@ export const ImageVerification = () => {
   const [exifData, setExifData] = useState<ExifInfo | null>(null);
   const [compression, setCompression] = useState<CompressionInfo | null>(null);
   const [forensics, setForensics] = useState<ForensicBundle | null>(null);
-  // Clear the current image/results whenever leaving the Image Verification page
-useEffect(() => {
-  return () => {
-    setLocalSelectedImage(null);
-    setExifData(null);
-    setCompression(null);
-    setForensics(null);
-    clearAnalysis("image");
-  };
-}, [clearAnalysis]);
+  const [isDragging, setIsDragging] = useState(false);
   const [showRegions, setShowRegions] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -169,86 +162,111 @@ useEffect(() => {
     runImageAnalysis(imageData, signals, forensicBundle);
   }, [runImageAnalysis]);
 
- const handleImageUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
+  const processFile = useCallback(async (file: File) => {
+    const validMimes = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/pjpeg", "image/x-png"];
+    const extension = file.name.toLowerCase().split(".").pop() || "";
+    const validExtensions = ["png", "jpg", "jpeg", "webp", "jfif"];
 
-  e.target.value = "";
-
-  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
-    toast.error("Please upload a PNG, JPG, or WEBP image");
-    return;
-  }
-
-  const exifPromise = extractExif(file);
-
-  const reader = new FileReader();
-
-  reader.onload = async (ev) => {
-    try {
-      const dataUrl = typeof ev.target?.result === "string" ? ev.target.result : "";
-      if (!dataUrl) {
-        throw new Error("The selected image could not be read.");
-      }
-
-      setLocalSelectedImage(dataUrl);
-
-    const dims = await new Promise<{ width: number; height: number }>((resolve) => {
-      const img = new Image();
-
-      img.onload = () => {
-        resolve({
-          width: img.naturalWidth,
-          height: img.naturalHeight,
-        });
-      };
-
-      img.onerror = () => {
-        resolve({
-          width: 0,
-          height: 0,
-        });
-      };
-
-      img.src = dataUrl;
-    });
-
-    const comp = analyzeCompression(
-      file,
-      dims.width,
-      dims.height
-    );
-
-    setCompression(comp);
-
-    const exif = await exifPromise;
-    setExifData(exif);
-
-    const forensicBundle = await analyzeImageForensics(dataUrl);
-    setForensics(forensicBundle);
-
-      runAnalysis(
-        dataUrl,
-        {
-          exif,
-          compression: comp,
-          dimensions: dims,
-          mime: file.type,
-        },
-        forensicBundle
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "The selected image could not be processed.";
-      toast.error(message);
+    if (!validMimes.includes(file.type) && !validExtensions.includes(extension)) {
+      toast.error("Please upload a PNG, JPG, or WEBP image");
+      return;
     }
-  };
 
-  reader.onerror = () => {
-    toast.error("The selected image could not be read.");
-  };
+    const exifPromise = extractExif(file);
+    const reader = new FileReader();
 
-  reader.readAsDataURL(file);
-}, [runAnalysis]);
+    reader.onload = async (ev) => {
+      try {
+        const dataUrl = typeof ev.target?.result === "string" ? ev.target.result : "";
+        if (!dataUrl) {
+          throw new Error("The selected image could not be read.");
+        }
+
+        setLocalSelectedImage(dataUrl);
+
+        const dims = await new Promise<{ width: number; height: number }>((resolve) => {
+          const img = new Image();
+          const timer = setTimeout(() => resolve({ width: 0, height: 0 }), 3000);
+
+          img.onload = () => {
+            clearTimeout(timer);
+            resolve({
+              width: img.naturalWidth || 0,
+              height: img.naturalHeight || 0,
+            });
+          };
+
+          img.onerror = () => {
+            clearTimeout(timer);
+            resolve({
+              width: 0,
+              height: 0,
+            });
+          };
+
+          img.src = dataUrl;
+        });
+
+        const comp = analyzeCompression(file, dims.width || 1, dims.height || 1);
+        setCompression(comp);
+
+        const exif = await exifPromise;
+        setExifData(exif);
+
+        const forensicBundle = await analyzeImageForensics(dataUrl);
+        setForensics(forensicBundle);
+
+        runAnalysis(
+          dataUrl,
+          {
+            exif,
+            compression: comp,
+            dimensions: dims,
+            mime: file.type || "image/jpeg",
+          },
+          forensicBundle
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "The selected image could not be processed.";
+        toast.error(message);
+      }
+    };
+
+    reader.onerror = () => {
+      toast.error("The selected image could not be read.");
+    };
+
+    reader.readAsDataURL(file);
+  }, [runAnalysis]);
+
+  const handleImageUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = "";
+    processFile(file);
+  }, [processFile]);
+
+  const handleDragOver = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(true);
+  }, []);
+
+  const handleDragLeave = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+  }, []);
+
+  const handleDrop = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      processFile(file);
+    }
+  }, [processFile]);
 
   /* ── Share / PDF ───────────────────────────── */
   const buildScanForReport = (): Scan | null => {
@@ -322,7 +340,12 @@ useEffect(() => {
         <div className="space-y-4">
           <div
             onClick={() => fileInputRef.current?.click()}
-            className="relative border-2 border-dashed border-border/50 rounded-lg p-6 text-center hover:border-primary/50 transition-all cursor-pointer glass-panel animate-lift overflow-hidden"
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            className={`relative border-2 border-dashed rounded-lg p-6 text-center transition-all cursor-pointer glass-panel animate-lift overflow-hidden ${
+              isDragging ? "border-primary bg-primary/10 shadow-lg shadow-primary/20" : "border-border/50 hover:border-primary/50"
+            }`}
           >
             {selectedImage ? (
               <div className="space-y-4">
@@ -369,7 +392,7 @@ useEffect(() => {
                       {showRegions ? <><EyeOff className="mr-1 h-3 w-3" />Hide regions</> : <><Eye className="mr-1 h-3 w-3" />Show regions</>}
                     </Button>
                   )}
-                  <Button variant="outline" className="glass-panel text-xs" onClick={(e) => { e.stopPropagation(); clearAnalysis("image"); setLocalSelectedImage(null); setExifData(null); setCompression(null); setForensics(null); }}>
+                  <Button variant="outline" className="glass-panel text-xs" onClick={(e) => { e.stopPropagation(); clearAnalysis("image"); setLocalSelectedImage(null); setExifData(null); setCompression(null); setForensics(null); if (fileInputRef.current) fileInputRef.current.value = ""; }}>
                     Remove
                   </Button>
                   <Button className="btn-tactile bg-primary text-primary-foreground font-semibold text-xs" disabled={isAnalyzing} onClick={(e) => { e.stopPropagation(); if (selectedImage) runAnalysis(selectedImage, undefined, forensics); }}>
@@ -388,7 +411,7 @@ useEffect(() => {
                 </div>
               </div>
             )}
-            <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={handleImageUpload} className="hidden" />
+            <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/jpg" onChange={handleImageUpload} className="hidden" />
           </div>
         </div>
       </Card>

@@ -66,11 +66,15 @@ function getLocalTokenUserId(token: string): string | null {
       base64Payload.length + ((4 - (base64Payload.length % 4)) % 4),
       "=",
     );
-    const payload = JSON.parse(atob(paddedPayload)) as { id?: unknown };
-    // Local Express backend tokens strictly issue and require { id: string } (MongoDB user ID).
-    // We intentionally reject 'sub' so Supabase access tokens are never mistakenly validated as local JWTs.
+    const payload = JSON.parse(atob(paddedPayload)) as { id?: unknown; sub?: unknown; exp?: unknown };
+    if (typeof payload?.exp === "number" && payload.exp * 1000 < Date.now()) {
+      return null;
+    }
     if (typeof payload?.id === "string" && payload.id.trim()) {
       return payload.id.trim();
+    }
+    if (typeof payload?.sub === "string" && payload.sub.trim()) {
+      return payload.sub.trim();
     }
     return null;
   } catch {
@@ -131,6 +135,32 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     setAuthProvider("local");
   };
 
+  const syncBackendOAuth = async (mappedUser: User, sbToken?: string) => {
+    try {
+      const res = await apiFetch("/api/auth/oauth-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: mappedUser.id,
+          email: mappedUser.email,
+          display_name: mappedUser.display_name,
+          avatar_url: mappedUser.avatar_url,
+          access_token: sbToken,
+          provider: "google",
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.token) {
+          safeSetStorage("verifact_token", data.token);
+          setToken(data.token);
+        }
+      }
+    } catch {
+      // Backend sync error is non-blocking
+    }
+  };
+
   useEffect(() => {
     let isMounted = true;
 
@@ -141,7 +171,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     let hasValidLocalSession = false;
 
-    // Apply strict local-token validation only to local sessions
+    // Apply strict token validation to stored sessions
     if (storedProvider === "local" || (!storedProvider && storedToken && storedUser)) {
       if (storedToken && storedUser) {
         try {
@@ -155,7 +185,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
             }
             hasValidLocalSession = true;
           } else {
-            // Invalid local session: clear local storage
+            // Invalid or expired local session: clear local storage
             if (storedProvider === "local") {
               safeRemoveStorage("verifact_user");
               safeRemoveStorage("verifact_token");
@@ -186,6 +216,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
           setUser(mappedUser);
           setToken(session.access_token);
           setAuthProvider("google");
+
+          await syncBackendOAuth(mappedUser, session.access_token);
         } else if (!hasValidLocalSession && storedProvider === "google") {
           // Stored Google session has expired and no local session exists
           safeRemoveStorage("verifact_user");
@@ -207,7 +239,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     initSupabaseSession();
 
     // 3. Listen for Supabase auth state transitions
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (!isMounted) return;
 
       if ((event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "USER_UPDATED") && session?.user) {
@@ -219,6 +251,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         setToken(session.access_token);
         setAuthProvider("google");
         setLoading(false);
+
+        await syncBackendOAuth(mappedUser, session.access_token);
       } else if (event === "SIGNED_OUT") {
         const currentProvider = safeGetStorage("verifact_auth_provider");
         if (currentProvider === "google") {

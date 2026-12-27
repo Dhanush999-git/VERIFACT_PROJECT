@@ -178,11 +178,21 @@ class TextDetector:
             )
         }
 
+        real_prob = round(float(probabilities[0].item()), 4) if len(probabilities) > 0 else 0.0
+        fake_prob = round(float(probabilities[1].item()), 4) if len(probabilities) > 1 else 0.0
+
+        explanation = (
+            f"The DistilBERT language model classified this text as {final_label} "
+            f"({round(confidence * 100, 1)}% confidence) based on stylistic and linguistic patterns."
+        )
+
         # ----------------------------------------------------
         # Return result
         # ----------------------------------------------------
 
         return {
+
+            "verdict": final_label,
 
             "label": final_label,
 
@@ -193,9 +203,17 @@ class TextDetector:
                 4
             ),
 
+            "real_probability": real_prob,
+
+            "fake_probability": fake_prob,
+
+            "explanation": explanation,
+
             "probabilities": probability_result,
 
             "model": MODEL_NAME,
+
+            "model_name": MODEL_NAME,
 
             "device": str(
                 self.device

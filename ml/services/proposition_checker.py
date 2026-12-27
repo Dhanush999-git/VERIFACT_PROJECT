@@ -51,6 +51,11 @@ class PropositionChecker:
         "located_in": [
             r"\b(?P<subject>[a-z][a-z\s']{0,80}?)\s+is\s+located\s+in\s+(?P<object>[a-z][a-z\s']{0,80})\b",
         ],
+        "defeated": [
+            r"\b(?P<subject>[a-z][a-z\s']{0,80}?)\s+defeated\s+(?P<object>[a-z][a-z\s']{0,80})\b",
+            r"\b(?P<subject>[a-z][a-z\s']{0,80}?)\s+beat\s+(?P<object>[a-z][a-z\s']{0,80})\b",
+            r"\b(?P<subject>[a-z][a-z\s']{0,80}?)\s+won\s+against\s+(?P<object>[a-z][a-z\s']{0,80})\b",
+        ],
     }
 
     NEGATED_RELATIONS = {

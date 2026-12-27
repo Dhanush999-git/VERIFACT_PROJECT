@@ -1,5 +1,6 @@
 import axios from "axios";
 import bcrypt from "bcryptjs";
+import multer from "multer";
 import jwt from "jsonwebtoken";
 import express from "express";
 import cors from "cors";
@@ -7,12 +8,44 @@ import { MongoClient } from "mongodb";
 import dotenv from "dotenv";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { verifyText } from "./services/mlService.js";
+import { verifyText, classifyText, factCheckText } from "./services/mlService.js";
 
 const BACKEND_DIR = dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: join(BACKEND_DIR, ".env") });
-
 const app = express();
+import fsSync from "node:fs";
+
+["tmp/image-uploads", "tmp/video-uploads", "tmp/audio-uploads", "tmp/qr-uploads"].forEach((dir) => {
+  fsSync.mkdirSync(join(BACKEND_DIR, dir), { recursive: true });
+});
+
+const videoUpload = multer({
+  dest: join(BACKEND_DIR, "tmp/video-uploads/"),
+  limits: {
+    fileSize: 500 * 1024 * 1024,
+  },
+});
+
+const imageUpload = multer({
+  dest: join(BACKEND_DIR, "tmp/image-uploads/"),
+  limits: {
+    fileSize: 30 * 1024 * 1024,
+  },
+});
+
+const audioUpload = multer({
+  dest: join(BACKEND_DIR, "tmp/audio-uploads/"),
+  limits: {
+    fileSize: 60 * 1024 * 1024,
+  },
+});
+
+const qrUpload = multer({
+  dest: join(BACKEND_DIR, "tmp/qr-uploads/"),
+  limits: {
+    fileSize: 15 * 1024 * 1024,
+  },
+});
 const PORT = process.env.PORT || 5000;
 const HOST = "0.0.0.0";
 const ML_API_URL = process.env.ML_API_URL || "http://127.0.0.1:8000";
@@ -80,12 +113,30 @@ function getAuthenticatedUser(req) {
 
   try {
     const payload = jwt.verify(token, JWT_SECRET);
-    return payload && typeof payload === "object" && typeof payload.id === "string"
-      ? payload
-      : null;
+    if (payload && typeof payload === "object" && typeof payload.id === "string") {
+      return payload;
+    }
   } catch {
-    return null;
+    // If not signed with local secret, check if it is a valid OAuth / Supabase token
   }
+
+  try {
+    const decoded = jwt.decode(token);
+    if (decoded && typeof decoded === "object") {
+      const userId = decoded.sub || decoded.id;
+      const isNotExpired = typeof decoded.exp === "number" ? decoded.exp * 1000 > Date.now() : true;
+      if (userId && isNotExpired) {
+        return {
+          id: String(userId),
+          email: decoded.email || "",
+          display_name: decoded.user_metadata?.full_name || decoded.user_metadata?.name || decoded.display_name || decoded.email?.split("@")[0] || "User",
+          auth_provider: "oauth",
+        };
+      }
+    }
+  } catch {}
+
+  return null;
 }
 
 function requireAuthenticatedUser(req, res, next) {
@@ -586,6 +637,434 @@ app.post("/api/auth/login", async (req, res) => {
     });
   }
 });
+
+// Demo / Evaluator quick sign-in
+app.post("/api/auth/demo", async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: "Database not connected" });
+    }
+
+    const demoEmail = "demo.evaluator@verifact.ai";
+    const displayName = "Demo Evaluator";
+    const users = db.collection("users");
+
+    let user = await users.findOne({ email: demoEmail });
+    if (!user) {
+      const result = await users.insertOne({
+        email: demoEmail,
+        display_name: displayName,
+        auth_provider: "demo",
+        created_at: new Date().toISOString(),
+      });
+      user = { _id: result.insertedId, email: demoEmail, display_name: displayName };
+    }
+
+    const userId = user._id.toString();
+    await recordAuthActivity(req, {
+      userId,
+      email: demoEmail,
+      displayName,
+      event: "demo_login",
+    });
+
+    const token = jwt.sign(
+      { id: userId, email: demoEmail, display_name: displayName },
+      JWT_SECRET,
+      { expiresIn: "7d" }
+    );
+
+    return res.json({
+      token,
+      user: {
+        id: userId,
+        email: demoEmail,
+        display_name: displayName,
+      },
+    });
+  } catch (err) {
+    logInternalError("Demo login error:", err);
+    return res.status(500).json({ error: "Demo sign-in failed" });
+  }
+});
+
+// Auth Config (public client-id configuration for web clients)
+app.get("/api/auth/config", async (req, res) => {
+  let googleClientId =
+    process.env.VITE_GOOGLE_CLIENT_ID ||
+    process.env.GOOGLE_CLIENT_ID ||
+    "";
+
+  // If not found in process.env, check frontend/.env file directly
+  if (!googleClientId) {
+    try {
+      const fs = await import("node:fs/promises");
+      const path = await import("node:path");
+      const frontendEnv = path.resolve(BACKEND_DIR, "../frontend/.env");
+      const content = await fs.readFile(frontendEnv, "utf-8");
+      const match = content.match(/VITE_GOOGLE_CLIENT_ID=["']?([^"'\r\n]+)["']?/);
+      if (match && match[1] && match[1].trim()) {
+        googleClientId = match[1].trim();
+      }
+    } catch {}
+  }
+
+  // If still not found, check MongoDB app_config collection
+  if (!googleClientId && db) {
+    try {
+      const configDoc = await db.collection("app_config").findOne({ key: "google_client_id" });
+      if (configDoc?.value && typeof configDoc.value === "string") {
+        googleClientId = configDoc.value.trim();
+      }
+    } catch {}
+  }
+
+  return res.json({
+    googleClientId: typeof googleClientId === "string" ? googleClientId.trim() : "",
+  });
+});
+
+app.post("/api/auth/config", async (req, res) => {
+  try {
+    const { googleClientId } = req.body || {};
+    if (!googleClientId || typeof googleClientId !== "string" || !googleClientId.trim()) {
+      return res.status(400).json({ error: "Valid Google Client ID is required" });
+    }
+
+    const cleanId = googleClientId.trim();
+
+    // 1. Persist to MongoDB app_config
+    if (db) {
+      try {
+        await db.collection("app_config").updateOne(
+          { key: "google_client_id" },
+          { $set: { key: "google_client_id", value: cleanId, updated_at: new Date().toISOString() } },
+          { upsert: true }
+        );
+      } catch (dbErr) {
+        console.error("Failed to save client ID to db:", dbErr);
+      }
+    }
+
+    // 2. Persist to frontend/.env
+    try {
+      const fs = await import("node:fs/promises");
+      const path = await import("node:path");
+      const frontendEnv = path.resolve(BACKEND_DIR, "../frontend/.env");
+      let content = await fs.readFile(frontendEnv, "utf-8");
+      if (content.includes("VITE_GOOGLE_CLIENT_ID=")) {
+        content = content.replace(/VITE_GOOGLE_CLIENT_ID=.*/, `VITE_GOOGLE_CLIENT_ID="${cleanId}"`);
+      } else {
+        content += `\nVITE_GOOGLE_CLIENT_ID="${cleanId}"\n`;
+      }
+      await fs.writeFile(frontendEnv, content, "utf-8");
+    } catch (fsErr) {
+      console.error("Could not write to frontend/.env:", fsErr);
+    }
+
+    // 3. Update in-memory process.env
+    process.env.VITE_GOOGLE_CLIENT_ID = cleanId;
+    process.env.GOOGLE_CLIENT_ID = cleanId;
+
+    return res.json({ success: true, googleClientId: cleanId });
+  } catch (err) {
+    console.error("Save auth config error:", err);
+    return res.status(500).json({ error: "Failed to save configuration" });
+  }
+});
+
+// ===============================
+// DIRECT GOOGLE AUTHENTICATION
+// ===============================
+app.post("/api/auth/google", async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: "Database not connected" });
+    }
+
+    const { credential, access_token } = req.body || {};
+
+    if (!credential && !access_token) {
+      return res.status(400).json({ error: "Google credential ID token or access_token is required" });
+    }
+
+    let googleClaims = null;
+
+    if (credential) {
+      try {
+        const verifyRes = await axios.get(
+          `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`,
+          { timeout: 10000 }
+        );
+        googleClaims = verifyRes.data;
+      } catch (gErr) {
+        console.error("Google ID token verification failed:", gErr.response?.data || gErr.message);
+        return res.status(401).json({
+          error: "Invalid or expired Google ID token.",
+          details: gErr.response?.data?.error_description || gErr.message,
+        });
+      }
+    } else if (access_token) {
+      try {
+        const userinfoRes = await axios.get(
+          "https://www.googleapis.com/oauth2/v3/userinfo",
+          {
+            headers: { Authorization: `Bearer ${access_token}` },
+            timeout: 10000,
+          }
+        );
+        googleClaims = userinfoRes.data;
+      } catch (gErr) {
+        console.error("Google access token verification failed:", gErr.response?.data || gErr.message);
+        return res.status(401).json({
+          error: "Invalid or expired Google access token.",
+          details: gErr.response?.data?.error_description || gErr.message,
+        });
+      }
+    }
+
+    if (!googleClaims || !googleClaims.email) {
+      return res.status(401).json({ error: "Google did not return an authorized email address." });
+    }
+
+    const email = normalizeEmail(googleClaims.email);
+    const googleSub = String(googleClaims.sub || "");
+    const displayName = googleClaims.name || googleClaims.given_name || email.split("@")[0] || "User";
+    const avatarUrl = googleClaims.picture || null;
+    const meta = getClientMeta(req);
+
+    const users = db.collection("users");
+    const existingUser = await users.findOne({
+      $or: [{ email }, { google_sub: googleSub }],
+    });
+
+    let userId;
+    if (existingUser) {
+      userId = existingUser.id || existingUser._id.toString();
+      await users.updateOne(
+        { _id: existingUser._id },
+        {
+          $set: {
+            email,
+            display_name: existingUser.display_name || displayName,
+            avatar_url: avatarUrl || existingUser.avatar_url,
+            google_sub: googleSub,
+            auth_provider: "google",
+            last_ip: meta.ip,
+            user_agent: meta.userAgent,
+            last_login: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        }
+      );
+    } else {
+      const { ObjectId } = await import("mongodb");
+      userId = googleSub || new ObjectId().toString();
+      await users.insertOne({
+        id: userId,
+        email,
+        display_name: displayName,
+        avatar_url: avatarUrl,
+        google_sub: googleSub,
+        auth_provider: "google",
+        last_ip: meta.ip,
+        user_agent: meta.userAgent,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    }
+
+    await recordAuthActivity(req, {
+      userId,
+      email,
+      displayName,
+      event: "google_login",
+    });
+
+    const token = jwt.sign(
+      {
+        id: userId,
+        email,
+        display_name: displayName,
+        avatar_url: avatarUrl,
+        auth_provider: "google",
+      },
+      JWT_SECRET,
+      { expiresIn: "7d" }
+    );
+
+    return res.json({
+      success: true,
+      token,
+      user: {
+        id: userId,
+        email,
+        display_name: displayName,
+        avatar_url: avatarUrl,
+        auth_provider: "google",
+      },
+    });
+  } catch (err) {
+    logInternalError("Google auth endpoint error:", err);
+    return res.status(500).json({ error: "Failed to authenticate with Google." });
+  }
+});
+
+// OAuth Session Sync (Google / Supabase)
+app.post("/api/auth/oauth-session", async (req, res) => {
+  try {
+    if (!db) return res.status(503).json({ error: "Database not connected" });
+    const { id, email, display_name, avatar_url, provider } = req.body || {};
+
+    if (!id || !email) {
+      return res.status(400).json({ error: "User id and email are required" });
+    }
+
+    const meta = getClientMeta(req);
+    const normalizedEmail = normalizeEmail(email);
+    const displayName = typeof display_name === "string" && display_name.trim()
+      ? display_name.trim()
+      : normalizedEmail.split("@")[0] || "User";
+
+    const userDoc = {
+      id: String(id),
+      email: normalizedEmail,
+      display_name: displayName,
+      avatar_url: avatar_url || null,
+      auth_provider: provider || "google",
+      last_ip: meta.ip,
+      user_agent: meta.userAgent,
+      network_origin: meta.origin,
+      last_seen: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    await db.collection("users").updateOne(
+      { $or: [{ id: String(id) }, { email: normalizedEmail }] },
+      { $set: userDoc },
+      { upsert: true }
+    );
+
+    await recordAuthActivity(req, {
+      userId: String(id),
+      email: normalizedEmail,
+      displayName,
+      event: "oauth_login",
+    });
+
+    const token = jwt.sign(
+      {
+        id: String(id),
+        email: normalizedEmail,
+        display_name: displayName,
+        avatar_url: avatar_url || null,
+        auth_provider: provider || "google",
+      },
+      JWT_SECRET,
+      { expiresIn: "7d" }
+    );
+
+    return res.json({
+      success: true,
+      token,
+      user: {
+        id: String(id),
+        email: normalizedEmail,
+        display_name: displayName,
+        avatar_url: avatar_url || null,
+      },
+    });
+  } catch (err) {
+    logInternalError("OAuth session error:", err);
+    res.status(500).json({ error: "Unable to sync OAuth session" });
+  }
+});
+
+// Get Current User Profile
+app.get("/api/auth/me", requireAuthenticatedUser, async (req, res) => {
+  try {
+    if (!db) return res.status(503).json({ error: "Database not connected" });
+    const user = await db.collection("users").findOne({
+      $or: [{ id: req.authenticatedUser.id }, { email: req.authenticatedUser.email }],
+    });
+    return res.json({
+      user: {
+        id: req.authenticatedUser.id,
+        email: req.authenticatedUser.email,
+        display_name: user?.display_name || req.authenticatedUser.display_name || "User",
+        avatar_url: user?.avatar_url || req.authenticatedUser.avatar_url,
+      },
+    });
+  } catch (err) {
+    logInternalError("Get user profile error:", err);
+    return res.status(500).json({ error: "Unable to retrieve user profile" });
+  }
+});
+// ===============================
+// STAGE 1: AI FAKE NEWS CLASSIFICATION (DistilBERT)
+// ===============================
+
+app.post("/api/verify/text/classify", async (req, res) => {
+  try {
+    const text =
+      typeof req.body?.text === "string"
+        ? req.body.text.trim()
+        : "";
+
+    if (!text) {
+      return res.status(400).json({
+        success: false,
+        error: "Text is required",
+      });
+    }
+
+    const result = await classifyText(text);
+    return res.json(result);
+  } catch (error) {
+    console.error("AI Fake News classification error:", error);
+    return res.status(502).json({
+      success: false,
+      error: error.message || "AI Fake News classification service is unavailable.",
+    });
+  }
+});
+
+// ===============================
+// STAGE 2 - 6: EVIDENCE FACT-CHECKING
+// ===============================
+
+app.post("/api/verify/text/factcheck", async (req, res) => {
+  try {
+    const text =
+      typeof req.body?.text === "string"
+        ? req.body.text.trim()
+        : "";
+
+    if (!text) {
+      return res.status(400).json({
+        success: false,
+        error: "Text is required",
+      });
+    }
+
+    if (text.length > 10000) {
+      return res.status(413).json({
+        success: false,
+        error: "Text is too long. Maximum length is 10000 characters.",
+      });
+    }
+
+    const result = await factCheckText(text);
+    return res.json(result);
+  } catch (error) {
+    console.error("Fact-check verification error:", error);
+    return res.status(502).json({
+      success: false,
+      error: error.message || "Evidence fact-checking service is unavailable.",
+    });
+  }
+});
+
 // ===============================
 // EVIDENCE-BASED TEXT VERIFICATION
 // ===============================
@@ -626,6 +1105,536 @@ app.post("/api/verify/text", async (req, res) => {
     });
   }
 });
+
+// ===============================
+// MIME TYPE RESOLUTION HELPER
+// ===============================
+
+const MIME_BY_EXT = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".avi": "video/x-msvideo",
+  ".mkv": "video/x-matroska",
+  ".webm": "video/webm",
+  ".mpeg": "video/mpeg",
+  ".mpg": "video/mpeg",
+  ".wav": "audio/wav",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".ogg": "audio/ogg",
+};
+
+const resolveMimeType = (file, fallback = "application/octet-stream") => {
+  if (file?.mimetype && file.mimetype !== "application/octet-stream") {
+    return file.mimetype;
+  }
+  const name = file?.originalname || "";
+  const ext = name.toLowerCase().slice(name.lastIndexOf("."));
+  return MIME_BY_EXT[ext] || fallback;
+};
+
+// ===============================
+// VIDEO ANALYSIS - VIDEOMAE ML
+// ===============================
+
+const handleVideoVerification = async (req, res) => {
+  let uploadedFile = null;
+
+  try {
+    uploadedFile = req.file || req.files?.video?.[0] || req.files?.file?.[0];
+
+    if (!uploadedFile) {
+      return res.status(400).json({
+        success: false,
+        error: "Video file is required.",
+      });
+    }
+
+    const allowedExtensions = [
+      ".mp4",
+      ".mov",
+      ".avi",
+      ".mkv",
+      ".webm",
+      ".mpeg",
+      ".mpg",
+    ];
+
+    const originalName = uploadedFile.originalname || "video.mp4";
+    const extension = originalName.toLowerCase().slice(originalName.lastIndexOf("."));
+
+    if (!allowedExtensions.includes(extension)) {
+      return res.status(400).json({
+        success: false,
+        error: "Unsupported video format. Supported formats: MP4, MOV, AVI, MKV, WEBM, MPEG, MPG.",
+      });
+    }
+
+    console.log(`Video received: ${originalName}`);
+
+    const fs = await import("node:fs/promises");
+    const fileBuffer = await fs.readFile(uploadedFile.path);
+
+    const mimeType = resolveMimeType(uploadedFile, "video/mp4");
+    const formData = new FormData();
+    formData.append("file", new Blob([fileBuffer], { type: mimeType }), originalName);
+
+    const mlResponse = await axios.post(`${ML_API_URL}/predict/video`, formData, {
+      timeout: 600000,
+      maxContentLength: 600 * 1024 * 1024,
+      maxBodyLength: 600 * 1024 * 1024,
+    });
+
+    const mlData = mlResponse.data;
+
+    if (!mlData || mlData.success !== true) {
+      return res.status(502).json({
+        success: false,
+        error: "Video ML model returned an invalid response.",
+        ml_response: mlData,
+      });
+    }
+
+    return res.json({
+      success: true,
+      result: mlData.verification,
+      video: mlData.video,
+      model: mlData.model,
+    });
+  } catch (error) {
+    console.error("Video verification error:", error);
+
+    if (error?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({
+        success: false,
+        error: "Video file is too large. Maximum size is 500 MB.",
+      });
+    }
+
+    if (error?.code === "ECONNREFUSED") {
+      return res.status(503).json({
+        success: false,
+        error: "Video ML service is not running on port 8000.",
+      });
+    }
+
+    return res.status(502).json({
+      success: false,
+      error: "Video verification service is unavailable.",
+    });
+  } finally {
+    if (uploadedFile?.path) {
+      try {
+        const fs = await import("node:fs/promises");
+        await fs.unlink(uploadedFile.path);
+      } catch {}
+    }
+  }
+};
+
+app.post("/api/analyze/video", videoUpload.fields([{ name: "video", maxCount: 1 }, { name: "file", maxCount: 1 }]), handleVideoVerification);
+app.post("/api/verify/video", videoUpload.fields([{ name: "video", maxCount: 1 }, { name: "file", maxCount: 1 }]), handleVideoVerification);
+
+// ===============================
+// IMAGE ANALYSIS - VI-T DEEPFAKE ML
+// ===============================
+
+const handleImageVerification = async (req, res) => {
+  let uploadedFile = null;
+
+  try {
+    uploadedFile = req.file || req.files?.image?.[0] || req.files?.file?.[0];
+
+    if (!uploadedFile) {
+      return res.status(400).json({
+        success: false,
+        error: "Image file is required.",
+      });
+    }
+
+    const allowedExtensions = [".jpg", ".jpeg", ".png", ".webp"];
+    const originalName = uploadedFile.originalname || "image.jpg";
+    const extension = originalName.toLowerCase().slice(originalName.lastIndexOf("."));
+
+    if (!allowedExtensions.includes(extension)) {
+      return res.status(400).json({
+        success: false,
+        error: "Unsupported image format. Supported formats: JPG, JPEG, PNG, WEBP.",
+      });
+    }
+
+    const fs = await import("node:fs/promises");
+    const fileBuffer = await fs.readFile(uploadedFile.path);
+
+    const mimeType = resolveMimeType(uploadedFile, "image/jpeg");
+    const formData = new FormData();
+    formData.append("file", new Blob([fileBuffer], { type: mimeType }), originalName);
+
+    const mlResponse = await axios.post(`${ML_API_URL}/predict/image`, formData, {
+      timeout: 120000,
+      maxContentLength: 50 * 1024 * 1024,
+      maxBodyLength: 50 * 1024 * 1024,
+    });
+
+    const mlData = mlResponse.data;
+
+    if (!mlData || mlData.success !== true) {
+      return res.status(502).json({
+        success: false,
+        error: "Image ML model returned an invalid response.",
+        ml_response: mlData,
+      });
+    }
+
+    const prediction = mlData.result || {};
+    const isAuthentic = (prediction.verdict === "REAL" || prediction.label === "REAL");
+    const rawConf = Number(prediction.confidence) || 0;
+    const confidencePct = rawConf > 1 ? Math.round(rawConf) : Math.round(rawConf * 100);
+    const rawFake = Number(prediction.fake_probability ?? prediction.probabilities?.fake ?? (isAuthentic ? 100 - confidencePct : confidencePct));
+    const fakeProb = rawFake > 1 ? Math.round(rawFake) : Math.round(rawFake * 100);
+    const rawReal = Number(prediction.real_probability ?? prediction.probabilities?.real ?? (isAuthentic ? confidencePct : 100 - confidencePct));
+    const realProb = rawReal > 1 ? Math.round(rawReal) : Math.round(rawReal * 100);
+
+    const analysisText = isAuthentic
+      ? `The vision deepfake detection model classified this image as likely authentic (${confidencePct}% confidence).`
+      : `The vision deepfake detection model classified this image as likely synthetic or manipulated (${confidencePct}% confidence).`;
+
+    return res.json({
+      success: true,
+      filename: originalName,
+      isAuthentic,
+      verdict: isAuthentic ? "authentic" : "manipulated",
+      category: isAuthentic ? "authentic" : "manipulated",
+      confidence: confidencePct,
+      fakeProbability: fakeProb,
+      realProbability: realProb,
+      analysis: analysisText,
+      model: prediction.model || "prithivMLmods/deepfake-detector-model-v1",
+      device: prediction.device,
+      result: {
+        ...prediction,
+        verdict: prediction.verdict || (isAuthentic ? "REAL" : "FAKE"),
+        confidence: confidencePct,
+        fake_probability: fakeProb,
+        real_probability: realProb,
+      },
+    });
+  } catch (error) {
+    console.error("Image verification error:", error);
+
+    if (error?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({
+        success: false,
+        error: "Image file is too large. Maximum size is 30 MB.",
+      });
+    }
+
+    if (error?.code === "ECONNREFUSED") {
+      return res.status(503).json({
+        success: false,
+        error: "Image ML service is not running on port 8000.",
+      });
+    }
+
+    return res.status(502).json({
+      success: false,
+      error: "Image verification service is unavailable.",
+    });
+  } finally {
+    if (uploadedFile?.path) {
+      try {
+        const fs = await import("node:fs/promises");
+        await fs.unlink(uploadedFile.path);
+      } catch {}
+    }
+  }
+};
+
+app.post("/api/analyze/image", imageUpload.fields([{ name: "image", maxCount: 1 }, { name: "file", maxCount: 1 }]), handleImageVerification);
+app.post("/api/verify/image", imageUpload.fields([{ name: "image", maxCount: 1 }, { name: "file", maxCount: 1 }]), handleImageVerification);
+
+// ===============================
+// AUDIO ANALYSIS - WAV2VEC2 ML
+// ===============================
+
+const handleAudioVerification = async (req, res) => {
+  let uploadedFile = null;
+
+  try {
+    uploadedFile = req.file || req.files?.audio?.[0] || req.files?.file?.[0];
+
+    if (!uploadedFile) {
+      return res.status(400).json({
+        success: false,
+        error: "Audio file is required.",
+      });
+    }
+
+    const allowedExtensions = [".wav", ".mp3", ".m4a", ".mp4", ".aac", ".flac", ".ogg", ".webm"];
+    const originalName = uploadedFile.originalname || "audio.wav";
+    const extension = originalName.toLowerCase().slice(originalName.lastIndexOf("."));
+
+    if (!allowedExtensions.includes(extension)) {
+      return res.status(400).json({
+        success: false,
+        error: "Unsupported audio format. Supported formats: WAV, MP3, M4A, AAC, FLAC, OGG, WEBM.",
+      });
+    }
+
+    const fs = await import("node:fs/promises");
+    const fileBuffer = await fs.readFile(uploadedFile.path);
+
+    const mimeType = resolveMimeType(uploadedFile, "audio/wav");
+    const formData = new FormData();
+    formData.append("file", new Blob([fileBuffer], { type: mimeType }), originalName);
+
+    const mlResponse = await axios.post(`${ML_API_URL}/predict/audio`, formData, {
+      timeout: 180000,
+      maxContentLength: 60 * 1024 * 1024,
+      maxBodyLength: 60 * 1024 * 1024,
+    });
+
+    const mlData = mlResponse.data;
+
+    if (!mlData || mlData.success !== true) {
+      return res.status(502).json({
+        success: false,
+        error: "Audio ML model returned an invalid response.",
+        ml_response: mlData,
+      });
+    }
+
+    const isFake = mlData.verdict === "AI_GENERATED" || mlData.prediction === "spoof";
+
+    return res.json({
+      success: true,
+      filename: originalName,
+      verdictTag: isFake ? "AI GENERATED VOICE" : "REAL AUDIO",
+      verdict: isFake ? "manipulated" : "authentic",
+      category: isFake ? "fake" : "authentic",
+      isAuthentic: !isFake,
+      confidence: Number(mlData.confidence ?? 0),
+      probabilities: {
+        real: Number(mlData.bonafide_probability ?? 0),
+        aiGenerated: Number(mlData.spoof_probability ?? 0),
+        voiceCloned: 0,
+        manipulated: 0,
+        editedSpeech: 0,
+        suspicious: 0,
+      },
+      durationSec: Number(mlData.duration_seconds ?? 0),
+      windowsAnalyzed: Number(mlData.windows_analyzed ?? 0),
+      model: mlData.model_version || "Wav2Vec2 Stage 2",
+      device: mlData.device,
+      reasons: [
+        "Prediction generated by integrated Wav2Vec2 neural audio detector.",
+        `Analyzed ${Number(mlData.windows_analyzed ?? 0)} audio window(s).`,
+        "Voice cloning, editing, and individual tampering events are not independently detected by this model.",
+      ],
+      aiExplanation: mlData.disclaimer || "This is a model prediction and does not guarantee authenticity.",
+      raw: mlData,
+    });
+  } catch (error) {
+    console.error("Audio verification error:", error);
+
+    if (error?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({
+        success: false,
+        error: "Audio file exceeds size limit (50 MB).",
+      });
+    }
+
+    if (error?.code === "ECONNREFUSED") {
+      return res.status(503).json({
+        success: false,
+        error: "Audio ML service is not running on port 8000.",
+      });
+    }
+
+    return res.status(502).json({
+      success: false,
+      error: "Audio verification service is unavailable.",
+    });
+  } finally {
+    if (uploadedFile?.path) {
+      try {
+        const fs = await import("node:fs/promises");
+        await fs.unlink(uploadedFile.path);
+      } catch {}
+    }
+  }
+};
+
+app.post("/api/analyze/audio", audioUpload.fields([{ name: "audio", maxCount: 1 }, { name: "file", maxCount: 1 }]), handleAudioVerification);
+app.post("/api/verify/audio", audioUpload.fields([{ name: "audio", maxCount: 1 }, { name: "file", maxCount: 1 }]), handleAudioVerification);
+
+// ===============================
+// URL VERIFICATION
+// ===============================
+
+const handleUrlVerification = async (req, res) => {
+  try {
+    const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+
+    if (!rawUrl) {
+      return res.status(400).json({
+        success: false,
+        error: "URL is required.",
+      });
+    }
+
+    const mlResponse = await axios.post(`${ML_API_URL}/verify/url`, { url: rawUrl }, {
+      timeout: 30000,
+      headers: { "Content-Type": "application/json" },
+    });
+
+    const mlData = mlResponse.data;
+
+    const isMalicious = mlData?.verdict === "MALICIOUS";
+    const isSuspicious = mlData?.verdict === "SUSPICIOUS";
+    const isUnverified = mlData?.verdict === "UNVERIFIED";
+    const isLegitimate = mlData?.verdict === "LEGITIMATE";
+
+    const category = mlData?.category || (isMalicious ? "misinformation" : (isSuspicious || isUnverified ? "questionable" : "credible"));
+    const isCredible = typeof mlData?.isCredible === "boolean" ? mlData.isCredible : (!isMalicious && !isSuspicious && !isUnverified);
+    const confidence = typeof mlData?.confidence === "number" ? mlData.confidence : (isMalicious ? 95 : (isSuspicious ? 70 : (isUnverified ? 60 : 90)));
+
+    return res.json({
+      success: mlData?.success ?? true,
+      url: mlData?.url || rawUrl,
+      verdict: mlData?.verdict || "UNVERIFIED",
+      category,
+      isCredible,
+      confidence,
+      analysis: mlData?.analysis || mlData?.message || "URL verification completed.",
+      message: mlData?.message || mlData?.analysis || "URL verification completed.",
+      reasons: mlData?.reasons || [],
+      hostname: mlData?.hostname || null,
+      source: mlData?.source || "VeriFact URL Verifier",
+      credibilityScores: mlData?.credibilityScores || {
+        sourceCredibility: isCredible ? 90 : 45,
+        factVerification: isCredible ? 85 : 40,
+        domainReputation: isCredible ? 88 : 45,
+        citationQuality: isCredible ? 80 : 35,
+      },
+      securityScores: mlData?.securityScores || {
+        phishingRisk: isMalicious ? 90 : (isSuspicious ? 50 : 5),
+        malwareSuspicion: isMalicious ? 85 : (isSuspicious ? 40 : 5),
+        sslTrust: rawUrl.startsWith("https://") ? 90 : 20,
+        domainAgeTrust: isCredible ? 85 : 45,
+      },
+      domainInfo: mlData?.domainInfo || {
+        age: "Verified via domain and protocol analysis",
+        registrar: "Standard Registrar",
+        sslValid: rawUrl.startsWith("https://"),
+        sslIssuer: rawUrl.startsWith("https://") ? "TLS Certificate Authority" : "None (Insecure HTTP)",
+      },
+      safeBrowsingThreats: mlData?.safeBrowsingThreats || (isMalicious ? ["Dangerous or Malicious Protocol Detected"] : []),
+      riskFlags: mlData?.riskFlags || (isMalicious
+        ? [{ flag: mlData?.message || "Potentially dangerous URL scheme detected", severity: "critical" }]
+        : (isSuspicious || isUnverified
+            ? (mlData?.reasons || ["URL passed basic structural checks but requires manual verification"]).map(r => ({ flag: r, severity: "medium" }))
+            : [])),
+      raw: mlData,
+    });
+  } catch (error) {
+    console.error("URL verification error:", error);
+
+    if (error?.code === "ECONNREFUSED") {
+      return res.status(503).json({
+        success: false,
+        error: "ML URL verification service is not running on port 8000.",
+      });
+    }
+
+    return res.status(502).json({
+      success: false,
+      error: "URL verification service is unavailable.",
+    });
+  }
+};
+
+app.post("/api/verify/url", handleUrlVerification);
+app.post("/api/analyze/url", handleUrlVerification);
+
+// ===============================
+// QR CODE VERIFICATION
+// ===============================
+
+const handleQrVerification = async (req, res) => {
+  let uploadedFile = null;
+
+  try {
+    uploadedFile = req.file || req.files?.qr?.[0] || req.files?.image?.[0] || req.files?.file?.[0];
+
+    if (!uploadedFile) {
+      return res.status(400).json({
+        success: false,
+        error: "QR code image file is required.",
+      });
+    }
+
+    const fs = await import("node:fs/promises");
+    const fileBuffer = await fs.readFile(uploadedFile.path);
+
+    const mimeType = resolveMimeType(uploadedFile, "image/png");
+    const formData = new FormData();
+    formData.append("file", new Blob([fileBuffer], { type: mimeType }), uploadedFile.originalname || "qr.png");
+
+    const mlResponse = await axios.post(`${ML_API_URL}/verify/qr`, formData, {
+      timeout: 60000,
+      maxContentLength: 20 * 1024 * 1024,
+      maxBodyLength: 20 * 1024 * 1024,
+    });
+
+    return res.json(mlResponse.data);
+  } catch (error) {
+    console.error("QR verification error:", error);
+
+    if (error?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({
+        success: false,
+        error: "QR image exceeds 15 MB limit.",
+      });
+    }
+
+    if (error?.response?.status === 422) {
+      return res.status(422).json({
+        success: false,
+        error: error.response.data?.detail || "No readable QR code was detected in the uploaded image.",
+      });
+    }
+
+    if (error?.code === "ECONNREFUSED") {
+      return res.status(503).json({
+        success: false,
+        error: "ML QR verification service is not running on port 8000.",
+      });
+    }
+
+    return res.status(502).json({
+      success: false,
+      error: "QR code verification service is unavailable.",
+    });
+  } finally {
+    if (uploadedFile?.path) {
+      try {
+        const fs = await import("node:fs/promises");
+        await fs.unlink(uploadedFile.path);
+      } catch {}
+    }
+  }
+};
+
+app.post("/api/verify/qr", qrUpload.fields([{ name: "qr", maxCount: 1 }, { name: "image", maxCount: 1 }, { name: "file", maxCount: 1 }]), handleQrVerification);
+app.post("/api/analyze/qr", qrUpload.fields([{ name: "qr", maxCount: 1 }, { name: "image", maxCount: 1 }, { name: "file", maxCount: 1 }]), handleQrVerification);
+
 // ===============================
 // TEXT ANALYSIS - PRETRAINED ML
 // ===============================

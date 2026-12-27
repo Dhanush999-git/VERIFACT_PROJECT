@@ -211,14 +211,10 @@ class PublisherURLFinder:
             f"/search?query={quote(query)}"
         )
 
-        print()
-        print("Searching publisher site:")
-        print(search_url)
-
         try:
             response = requests.get(
                 search_url,
-                timeout=20,
+                timeout=4,
                 headers={
                     "User-Agent": (
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -231,10 +227,6 @@ class PublisherURLFinder:
             response.raise_for_status()
 
         except requests.exceptions.RequestException as error:
-            print(
-                f"Publisher search failed: {error}"
-            )
-
             return []
 
         return self._extract_links(
@@ -262,12 +254,14 @@ class PublisherURLFinder:
         best_match = None
         best_score = 0.0
 
-        for query in queries:
-
+        for query in queries[:2]:
             links = self._search_publisher(
                 publisher_url,
                 query
             )
+            if not links:
+                # If first query failed or publisher site doesn't support this search endpoint, break early
+                break
 
             for link in links:
 

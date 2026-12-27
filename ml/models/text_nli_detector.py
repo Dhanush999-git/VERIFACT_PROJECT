@@ -2,7 +2,18 @@ import torch
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
 
+from pathlib import Path
+from huggingface_hub import try_to_load_from_cache
+
 MODEL_NAME = "Yuu-Xie/fever-nli-modernbert-large"
+
+
+def _resolve_model_source() -> str:
+    """Use local snapshot from cache if available to prevent network stalls."""
+    cached_config = try_to_load_from_cache(MODEL_NAME, "config.json")
+    if cached_config:
+        return str(Path(cached_config).parent)
+    return MODEL_NAME
 
 
 class TextNLIVerifier:
@@ -18,12 +29,14 @@ class TextNLIVerifier:
 
         print(f"Device: {self.device}")
 
+        model_source = _resolve_model_source()
+
         self.tokenizer = AutoTokenizer.from_pretrained(
-            MODEL_NAME
+            model_source
         )
 
         self.model = AutoModelForSequenceClassification.from_pretrained(
-            MODEL_NAME
+            model_source
         )
 
         self.model.to(self.device)
@@ -39,18 +52,13 @@ class TextNLIVerifier:
         if not evidence or not evidence.strip():
             raise ValueError("Evidence cannot be empty.")
 
-        # IMPORTANT:
-        # NLI expects:
-        #
-        # premise   = evidence
-        # hypothesis = claim
-        #
-        # We are therefore checking:
-        #
-        # "Does this evidence support the user's claim?"
+        # FEVER NLI dataset format for Yuu-Xie/fever-nli-modernbert-large:
+        # Sentence A (Hypothesis/Claim) = claim
+        # Sentence B (Premise/Evidence) = evidence
+        # Checking: Does evidence support or contradict the claim?
         inputs = self.tokenizer(
-            evidence,
             claim,
+            evidence,
             return_tensors="pt",
             truncation=True,
             max_length=256,

@@ -326,8 +326,8 @@ class EvidenceRanker:
         self,
         claim: str,
         evidence_passages: list,
-        minimum_similarity: float = 0.35,
-        minimum_concept_overlap: float = 0.20,
+        minimum_similarity: float = 0.28,
+        minimum_concept_overlap: float = 0.15,
         top_k: int = 5
     ):
 
@@ -407,8 +407,8 @@ class EvidenceRanker:
 
 
             if (
-                concept_overlap
-                < minimum_concept_overlap
+                similarity < 0.45
+                and concept_overlap < minimum_concept_overlap
             ):
 
                 continue

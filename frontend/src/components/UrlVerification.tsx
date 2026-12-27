@@ -4,12 +4,14 @@ import { useAuth } from "@/contexts/AuthContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
-import { Loader2, ShieldCheck, AlertTriangle, ShieldAlert, Globe, Lock, Clock, Bug } from "lucide-react";
+import { Loader2, ShieldCheck, AlertTriangle, ShieldAlert, Globe, Lock, Clock, Bug, Download, Share2 } from "lucide-react";
 import { toast } from "sonner";
 import { Progress } from "@/components/ui/progress";
 import { AnalysisProgress } from "./AnalysisProgress";
 import { motion, AnimatePresence } from "framer-motion";
 import { ForensicErrorNotice } from "@/components/ui/ForensicErrorNotice";
+import type { Scan } from "@/hooks/useScans";
+import { generateForensicReport } from "@/lib/forensicReport";
 
 interface RiskFlag { flag: string; severity: "low" | "medium" | "high" | "critical" }
 interface UrlResult {
@@ -53,6 +55,8 @@ export const UrlVerification = () => {
   const icon = (cat: string) => cat === "credible" ? <ShieldCheck className="w-6 h-6 text-success" /> : cat === "questionable" ? <AlertTriangle className="w-6 h-6 text-warning" /> : <ShieldAlert className="w-6 h-6 text-destructive" />;
   const catCls = (cat: string) => cat === "credible" ? "bg-success/10" : cat === "questionable" ? "bg-warning/10" : "bg-destructive/10";
 
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+
   // Derive top-line verdict tag for URLs
   const deriveTag = (r: UrlResult): { tag: string; metricLabel: string; metricValue: number; cls: string } => {
     const phishing = r.securityScores?.phishingRisk ?? 0;
@@ -69,6 +73,64 @@ export const UrlVerification = () => {
     return { tag: "REAL / CREDIBLE", metricLabel: "Credibility Score", metricValue: credibility, cls: "bg-success/15 border-success/50 text-success" };
   };
 
+  const buildScanForReport = (): Scan | null => {
+    if (!result || urlState.error) return null;
+    const t = deriveTag(result);
+    return {
+      id: crypto.randomUUID(),
+      user_id: user?.id ?? "anonymous",
+      scan_type: "url",
+      input_label: url.trim() || result.hostname || "URL scan",
+      file_path: null,
+      verdict: t.tag,
+      confidence: Math.round(t.metricValue),
+      source_type: "url",
+      details: {
+        ...result,
+        url: url.trim(),
+        verdictTag: t.tag,
+        aiExplanation: result.analysis || "URL credibility and domain security audit completed.",
+      },
+      effects: (result.riskFlags || []).map((rf) => ({ name: rf.flag, severity: rf.severity })),
+      created_at: new Date().toISOString(),
+    } as Scan;
+  };
+
+  const handleDownloadReport = () => {
+    if (!result || urlState.error || isAnalyzing) {
+      toast.error("No valid completed URL verification result available to export.");
+      return;
+    }
+    try {
+      setIsGeneratingPdf(true);
+      const scan = buildScanForReport();
+      if (!scan) throw new Error("Could not construct report from current scan.");
+      generateForensicReport(scan);
+      toast.success("URL forensic PDF report downloaded successfully.");
+    } catch (err) {
+      console.error("URL PDF export failed:", err);
+      toast.error("Failed to generate URL report. Please try again.");
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
+
+  const handleShare = async () => {
+    if (!result) return;
+    const t = deriveTag(result);
+    const summary = `Verifact URL Audit: ${t.tag} (${Math.round(t.metricValue)}%) · ${url.trim()}`;
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: "Verifact URL Audit", text: summary });
+      } else {
+        await navigator.clipboard.writeText(summary);
+        toast.success("Summary copied to clipboard");
+      }
+    } catch {
+      /* user cancelled */
+    }
+  };
+
   return (
     <div className="space-y-6">
       <Card className="glass-panel p-6 animate-glass-fade border-border/50">
@@ -83,9 +145,23 @@ export const UrlVerification = () => {
               className="pl-10 glass-panel rounded-xl text-sm border-border/60 focus:border-primary/50"
             />
           </div>
-          <Button onClick={analyzeUrl} disabled={isAnalyzing} className="w-full btn-tactile bg-primary text-primary-foreground font-semibold text-xs py-2.5 rounded-xl" size="lg">
-            {isAnalyzing ? <><Loader2 className="mr-2 h-4 w-4 animate-spin" />Auditing domain security & credibility…</> : "Audit URL Authenticity"}
-          </Button>
+          <div className="flex gap-2">
+            <Button onClick={analyzeUrl} disabled={isAnalyzing} className="flex-1 btn-tactile bg-primary text-primary-foreground font-semibold text-xs py-2.5 rounded-xl" size="lg">
+              {isAnalyzing ? <><Loader2 className="mr-2 h-4 w-4 animate-spin" />Auditing domain security & credibility…</> : (result ? "Re-audit URL" : "Audit URL Authenticity")}
+            </Button>
+            {(url || result) && !isAnalyzing && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  clearAnalysis("url");
+                  setUrl("");
+                }}
+                className="glass-panel text-xs py-2.5 rounded-xl px-4"
+              >
+                Clear
+              </Button>
+            )}
+          </div>
         </div>
       </Card>
 
@@ -121,21 +197,42 @@ export const UrlVerification = () => {
       )}
 
       <AnimatePresence>
-        {result && (
+        {result && !urlState.error && (
           <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="space-y-4">
-            {/* Hero verdict tag */}
+            {/* Hero verdict tag & actions */}
             {(() => {
               const t = deriveTag(result);
               return (
                 <Card className={`glass-panel p-6 border-2 ${t.cls} animate-glass-ripple`}>
-                  <div className="flex items-center justify-between gap-4">
-                    <div>
+                  <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                    <div className="flex-1">
                       <p className="text-xs uppercase tracking-widest opacity-70 mb-1 font-semibold">URL Fact-Check Verdict</p>
                       <h2 className="text-2xl md:text-3xl font-extrabold tracking-tight">{t.tag}</h2>
-                      <p className="text-xs opacity-70 mt-1">{t.metricLabel}</p>
+                      <p className="text-xs opacity-70 mt-1">{t.metricLabel}: <span className="font-semibold">{Math.round(t.metricValue)}%</span></p>
                     </div>
-                    <div className="text-right">
-                      <div className="text-4xl md:text-5xl font-extrabold tabular-nums">{Math.round(t.metricValue)}%</div>
+
+                    <div className="flex flex-col sm:flex-row md:flex-row items-center gap-4 shrink-0">
+                      <div className="text-right hidden sm:block">
+                        <div className="text-4xl md:text-5xl font-extrabold tabular-nums">{Math.round(t.metricValue)}%</div>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row md:flex-col gap-2 shrink-0">
+                        <Button
+                          onClick={handleDownloadReport}
+                          disabled={isGeneratingPdf || isAnalyzing}
+                          className="bg-gradient-primary font-semibold text-xs py-2.5 px-4 rounded-xl shadow-md"
+                          id="url-download-report-btn"
+                        >
+                          {isGeneratingPdf ? (
+                            <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Generating PDF…</>
+                          ) : (
+                            <><Download className="mr-2 h-4 w-4" /> Download PDF Report</>
+                          )}
+                        </Button>
+                        <Button variant="outline" onClick={handleShare} className="glass-panel text-xs py-2.5 px-4 rounded-xl">
+                          <Share2 className="mr-2 h-4 w-4" /> Share
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 </Card>
@@ -155,10 +252,10 @@ export const UrlVerification = () => {
                 </div>
                 <p className="text-sm text-muted-foreground border-t border-border/50 pt-4">{result.analysis}</p>
 
-                {!result.isCredible && (
+                {result.category === "misinformation" && (
                   <div className="p-4 glass-panel rounded-lg border-2 border-destructive glass-glow">
-                    <p className="text-destructive font-bold text-lg">⚠ MISINFORMATION SOURCE</p>
-                    <p className="text-sm text-muted-foreground mt-1">This website shows multiple credibility issues</p>
+                    <p className="text-destructive font-bold text-lg">⚠ MALICIOUS / MISINFORMATION SOURCE</p>
+                    <p className="text-sm text-muted-foreground mt-1">This website shows strong signs of phishing, malware, or misinformation.</p>
                   </div>
                 )}
 

@@ -70,7 +70,7 @@ export const QrVerification = () => {
     reader.onload = (ev) => {
       const dataUrl = ev.target?.result as string;
       setSelectedImage(dataUrl);
-      runQrAnalysis(dataUrl);
+      runQrAnalysis(dataUrl, undefined, true);
     };
     reader.readAsDataURL(file);
   }, []);
@@ -131,10 +131,10 @@ export const QrVerification = () => {
                 </div>
 
                 <div className="flex gap-2 justify-center flex-wrap">
-                  <Button variant="outline" className="glass-panel" onClick={(e) => { e.stopPropagation(); clearAnalysis("qr"); setSelectedImage(null); setManualPayload(""); }}>
+                  <Button variant="outline" className="glass-panel" onClick={(e) => { e.stopPropagation(); clearAnalysis("qr"); setSelectedImage(null); setManualPayload(""); if (fileInputRef.current) fileInputRef.current.value = ""; }}>
                     Remove
                   </Button>
-                  <Button className="bg-gradient-primary" disabled={isAnalyzing} onClick={(e) => { e.stopPropagation(); if (selectedImage) runQrAnalysis(selectedImage); }}>
+                  <Button className="bg-gradient-primary" disabled={isAnalyzing} onClick={(e) => { e.stopPropagation(); if (selectedImage) runQrAnalysis(selectedImage, undefined, true); }}>
                     {isAnalyzing ? <><Loader2 className="mr-2 h-4 w-4 animate-spin" />Scanning...</> : <><QrCode className="mr-2 h-4 w-4" />Re-analyze</>}
                   </Button>
                 </div>

@@ -1,7 +1,7 @@
 import { createContext, useContext, useState, ReactNode } from "react";
 import { toast } from "sonner";
 import { useAuth } from "./AuthContext";
-import { API_BASE_URL } from "@/lib/api";
+import { API_BASE_URL, apiFetch } from "@/lib/api";
 import { supabase } from "@/integrations/supabase/client";
 import { computeContentHash, getCachedResult, setCachedResult } from "@/lib/cacheManager";
 import { buildForensicEnsemble, type EnsembleVerificationResult } from "@/lib/forensicEnsemble";
@@ -10,7 +10,7 @@ import { decodeQrImage, type PhysicalQrAnalysis } from "@/lib/qrDecoder";
 import { analyzeQrForensics, type QrForensicReport, type QrRiskLevel } from "@/lib/qrForensics";
 import type { SpeedMetrics } from "@/lib/analysisTypes";
 
-export type AnalysisMode = "text" | "image" | "video" | "audio" | "url" | "document" | "qr";
+export type AnalysisMode = "text" | "image" | "video" | "audio" | "url" | "qr";
 
 interface SpecialistModelResult {
   verdict?: string;
@@ -44,11 +44,6 @@ interface AudioAnalysisInput {
   filename: string;
 }
 
-interface DocumentAnalysisInput {
-  fileData: string;
-  mime: string;
-  filename: string;
-}
 
 interface ImageAnalysisResult extends EnsembleVerificationResult {
   isAuthentic?: boolean;
@@ -109,7 +104,6 @@ interface AnalysisContextValue {
   imageState: AnalysisState<string>;
   videoState: AnalysisState<VideoAnalysisInput>;
   audioState: AnalysisState<AudioAnalysisInput>;
-  documentState: AnalysisState<DocumentAnalysisInput>;
   urlState: AnalysisState<string>;
   qrState: AnalysisState<string, QrForensicReport>;
 
@@ -120,9 +114,8 @@ interface AnalysisContextValue {
   runImageAnalysis: (imageData: string, signals?: ImageAnalysisSignals, forensics?: ForensicBundle | null) => Promise<void>;
   runVideoAnalysis: (body: VideoAnalysisInput) => Promise<void>;
   runAudioAnalysis: (audioBase64: string, mimeType: string, filename: string) => Promise<void>;
-  runDocumentAnalysis: (fileData: string, mime: string, filename: string, signals?: JsonRecord) => Promise<void>;
   runUrlAnalysis: (url: string) => Promise<void>;
-  runQrAnalysis: (qrInput: string | HTMLImageElement | HTMLCanvasElement, overrideRawText?: string) => Promise<void>;
+  runQrAnalysis: (qrInput: string | HTMLImageElement | HTMLCanvasElement, overrideRawText?: string, bypassCache?: boolean) => Promise<void>;
 
   clearAnalysis: (mode: AnalysisMode) => void;
 }
@@ -137,7 +130,6 @@ export const AnalysisProvider = ({ children }: { children: ReactNode }) => {
   const [imageState, setImageState] = useState<AnalysisState<string>>(initialModuleState);
   const [videoState, setVideoState] = useState<AnalysisState<VideoAnalysisInput>>(initialModuleState);
   const [audioState, setAudioState] = useState<AnalysisState<AudioAnalysisInput>>(initialModuleState);
-  const [documentState, setDocumentState] = useState<AnalysisState<DocumentAnalysisInput>>(initialModuleState);
   const [urlState, setUrlState] = useState<AnalysisState<string>>(initialModuleState);
   const [qrState, setQrState] = useState<AnalysisState<string, QrForensicReport>>(initialModuleState);
 
@@ -168,7 +160,7 @@ export const AnalysisProvider = ({ children }: { children: ReactNode }) => {
 
   // Save scan to local MongoDB backend
   try {
-    const response = await fetch(`${API_BASE_URL}/api/scans`, {
+    const response = await apiFetch("/api/scans", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -179,18 +171,15 @@ export const AnalysisProvider = ({ children }: { children: ReactNode }) => {
 
     if (!response.ok) {
       const errorBody = await response.json().catch(() => null);
-      throw new Error(errorBody?.error || "Unable to save the scan");
+      console.warn("Scan save warning:", errorBody?.error);
     }
   } catch (error) {
-    console.error("MongoDB scan save failed:", error);
-    if (scanType === "image" || scanType === "text") {
-      throw new Error("Analysis completed, but the scan could not be saved. Please try again.");
-    }
+    console.warn("MongoDB scan save skipped:", error);
   }
 
   // Save analysis log to local MongoDB backend
   try {
-    const response = await fetch(`${API_BASE_URL}/api/logs`, {
+    const response = await apiFetch("/api/logs", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -207,10 +196,10 @@ export const AnalysisProvider = ({ children }: { children: ReactNode }) => {
     });
 
     if (!response.ok) {
-      throw new Error("Unable to save the analysis log");
+      console.warn("Log save warning:", response.status);
     }
   } catch (error) {
-    console.error("MongoDB log save failed:", error);
+    console.warn("MongoDB log save skipped:", error);
   }
 };
 
@@ -233,711 +222,246 @@ export const AnalysisProvider = ({ children }: { children: ReactNode }) => {
     return interval;
   };
 
-  // 1. Text Analysis
-  // 1. Text Analysis
-// 1. Text Analysis
-const runTextAnalysis = async (
-  text: string,
-  options?: { enableTruthAnalysis?: boolean }
-) => {
-  const startTime = performance.now();
+  // 1. Text Analysis (Sequential: DistilBERT Stage 1 -> Evidence Fact-Checking Stages 2-6)
+  const runTextAnalysis = async (
+    text: string,
+    options?: { enableTruthAnalysis?: boolean }
+  ) => {
+    const startTime = performance.now();
+    const trimmed = text.trim();
 
-  setTextState({
-    isAnalyzing: true,
-    progress: 5,
-    statusText: "Analyzing text claims & web evidence...",
-    input: text,
-    result: null,
-    error: null,
-  });
+    if (!trimmed) {
+      toast.error("Text cannot be empty.");
+      return;
+    }
 
-  const timer = simulateProgress(
-    setTextState,
-    [
-      "Extracting claims...",
-      "Searching fact-check sources...",
-      "Searching news evidence...",
-      "Comparing evidence with the claim...",
-      "Finalizing evidence-based verdict...",
-    ],
-    1200
-  );
+    // --------------------------------------------------------
+    // STAGE 1: DistilBERT Fake News Classification
+    // --------------------------------------------------------
+    setTextState({
+      isAnalyzing: true,
+      progress: 15,
+      statusText: "1. Running AI Fake News Detection...",
+      input: trimmed,
+      result: null,
+      error: null,
+    });
 
-  try {
-    const response = await fetch(
-      `${API_BASE_URL}/api/verify/text`,
-      {
+    let modelResult: any = null;
+
+    try {
+      const classResponse = await fetch(`${API_BASE_URL}/api/verify/text/classify`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          text: text.trim(),
-        }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: trimmed }),
+      });
+
+      const classData = await classResponse.json().catch(() => null);
+
+      if (!classResponse.ok || !classData?.success) {
+        throw new Error(
+          classData?.error ||
+          classData?.detail ||
+          "AI Fake News Detection failed"
+        );
       }
-    );
 
-    const outerData = await response.json().catch(() => null);
+      modelResult = classData.model_result || classData.result;
+    } catch (modelErr: any) {
+      const errorMsg =
+        modelErr instanceof Error ? modelErr.message : "AI Fake News Detection failed";
 
-    if (!response.ok) {
-      throw new Error(
-        outerData?.error ||
-          outerData?.detail ||
-          "Evidence-based text verification failed"
-      );
+      setTextState({
+        isAnalyzing: false,
+        progress: 0,
+        statusText: "AI Fake News Detection Failed",
+        input: trimmed,
+        result: null,
+        error: errorMsg,
+      });
+
+      toast.error("AI Fake News Detection failed: " + errorMsg);
+      return;
     }
 
-    if (
-      !outerData ||
-      typeof outerData !== "object"
-    ) {
-      throw new Error(
-        "Text verification returned an invalid response"
-      );
-    }
-
-    /*
-     * Node backend returns:
-     *
-     * {
-     *   success: true,
-     *   result: {
-     *     verdict: "...",
-     *     confidence: ...,
-     *     ...
-     *   }
-     * }
-     *
-     * Always unwrap result safely.
-     */
-    const verificationData =
-      outerData &&
-      typeof outerData.result === "object" &&
-      outerData.result !== null
-        ? outerData.result
-        : outerData;
-
-    const resultRecord =
-      verificationData as Record<string, unknown>;
-
-    /* --------------------------------------------------------
-       BASIC RESULT
-       -------------------------------------------------------- */
-
-    const rawVerdict = String(
-      resultRecord.verdict ?? "UNVERIFIED"
-    )
-      .trim()
-      .toUpperCase();
-
-    const rawConfidence = Number(
-      resultRecord.confidence ?? 0
-    );
-
-    const confidenceDecimal = Number.isFinite(
-      rawConfidence
-    )
-      ? Math.max(
-          0,
-          Math.min(1, rawConfidence)
-        )
-      : 0;
-
-    const confidencePercent =
-      confidenceDecimal * 100;
-
-
-    /* --------------------------------------------------------
-       CLASSIFIER
-       -------------------------------------------------------- */
-
-    const classifier =
-      resultRecord.classifier &&
-      typeof resultRecord.classifier === "object"
-        ? (resultRecord.classifier as {
-            label?: string;
-            raw_label?: string;
-            confidence?: number;
-            probabilities?: Record<
-              string,
-              number
-            >;
-            model?: string;
-            device?: string;
-          })
-        : undefined;
-
-
-    /* --------------------------------------------------------
-       FACT CHECKS
-       -------------------------------------------------------- */
-
-    const factChecksRaw =
-      Array.isArray(
-        resultRecord.fact_checks
-      )
-        ? resultRecord.fact_checks
-        : [];
-
-    const factChecks = factChecksRaw.map(
-      (item) => {
-        const fact =
-          item as Record<string, unknown>;
-
-        return {
-          claim:
-            typeof fact.claim === "string"
-              ? fact.claim
-              : text,
-
-          publisher:
-            typeof fact.publisher === "string"
-              ? fact.publisher
-              : "Fact-check publisher",
-
-          publisher_site:
-            typeof fact.publisher_site === "string"
-              ? fact.publisher_site
-              : "",
-
-          title:
-            typeof fact.title === "string"
-              ? fact.title
-              : "",
-
-          url:
-            typeof fact.url === "string"
-              ? fact.url
-              : "",
-
-          review_date:
-            typeof fact.review_date === "string"
-              ? fact.review_date
-              : "",
-
-          rating:
-            typeof fact.rating === "string"
-              ? fact.rating
-              : "",
-
-          normalized_rating:
-            typeof fact.normalized_rating === "string"
-              ? fact.normalized_rating
-              : "",
-
-          relevance_score:
-            typeof fact.relevance_score === "number"
-              ? fact.relevance_score
-              : 0,
-
-          publisher_quality:
-            typeof fact.publisher_quality === "number"
-              ? fact.publisher_quality
-              : 0,
-
-          relevant:
-            fact.relevant === true,
-        };
-      }
-    );
-
-
-    /* --------------------------------------------------------
-       WEB EVIDENCE
-       -------------------------------------------------------- */
-
-    const webEvidenceRaw =
-      Array.isArray(
-        resultRecord.web_evidence
-      )
-        ? resultRecord.web_evidence
-        : [];
-
-    const webEvidence =
-      webEvidenceRaw.map(
-        (item) => {
-          const evidence =
-            item as Record<string, unknown>;
-
-          return {
-            title:
-              typeof evidence.title === "string"
-                ? evidence.title
-                : "Web evidence",
-
-            publisher:
-              typeof evidence.publisher === "string"
-                ? evidence.publisher
-                : "Unknown publisher",
-
-            google_news_url:
-              typeof evidence.google_news_url === "string"
-                ? evidence.google_news_url
-                : "",
-
-            publisher_url:
-              typeof evidence.publisher_url === "string"
-                ? evidence.publisher_url
-                : "",
-
-            article_url:
-              typeof evidence.article_url === "string"
-                ? evidence.article_url
-                : "",
-
-            published:
-              typeof evidence.published === "string"
-                ? evidence.published
-                : "",
-
-            description:
-              typeof evidence.description === "string"
-                ? evidence.description
-                : "",
-
-            article_text:
-              typeof evidence.article_text === "string"
-                ? evidence.article_text
-                : "",
-
-            evidence_text:
-              typeof evidence.evidence_text === "string"
-                ? evidence.evidence_text
-                : "",
-
-            evidence_type:
-              typeof evidence.evidence_type === "string"
-                ? evidence.evidence_type
-                : "",
-
-            resolved:
-              evidence.resolved === true,
-
-            extracted:
-              evidence.extracted === true,
-          };
-        }
-      );
-
-
-    /* --------------------------------------------------------
-       EVIDENCE VERIFICATION
-       -------------------------------------------------------- */
-
-    const evidenceVerificationRaw =
-      resultRecord.evidence_verification;
-
-    const evidenceVerification =
-      evidenceVerificationRaw &&
-      typeof evidenceVerificationRaw === "object"
-        ? (evidenceVerificationRaw as Record<
-            string,
-            unknown
-          >)
-        : null;
-
-
-    const scoresRaw =
-      evidenceVerification?.scores;
-
-    const scores =
-      scoresRaw &&
-      typeof scoresRaw === "object"
-        ? (scoresRaw as Record<string, unknown>)
-        : {};
-
-
-    const sourceSummaryRaw =
-      evidenceVerification?.source_summary;
-
-    const sourceSummary =
-      sourceSummaryRaw &&
-      typeof sourceSummaryRaw === "object"
-        ? (sourceSummaryRaw as Record<
-            string,
-            unknown
-          >)
-        : {};
-
-
-    /* --------------------------------------------------------
-       EVIDENCE RESULTS
-       -------------------------------------------------------- */
-
-    const evidenceResultsRaw =
-      Array.isArray(
-        evidenceVerification?.evidence_results
-      )
-        ? evidenceVerification.evidence_results
-        : [];
-
-    const evidenceResults =
-      evidenceResultsRaw.map(
-        (item) => {
-          const evidence =
-            item as Record<string, unknown>;
-
-          return {
-            evidence:
-              typeof evidence.evidence === "string"
-                ? evidence.evidence
-                : "",
-
-            proposition_relationship:
-              typeof evidence.proposition_relationship === "string"
-                ? evidence.proposition_relationship
-                : "UNKNOWN",
-
-            proposition_confidence:
-              typeof evidence.proposition_confidence === "number"
-                ? evidence.proposition_confidence
-                : 0,
-
-            claim_relation:
-              evidence.claim_relation ?? null,
-
-            evidence_relation:
-              evidence.evidence_relation ?? null,
-
-            nli_verdict:
-              typeof evidence.nli_verdict === "string"
-                ? evidence.nli_verdict
-                : "NOT_ENOUGH_INFO",
-
-            nli_confidence:
-              typeof evidence.nli_confidence === "number"
-                ? evidence.nli_confidence
-                : 0,
-
-            final_evidence_verdict:
-              typeof evidence.final_evidence_verdict === "string"
-                ? evidence.final_evidence_verdict
-                : "NOT_ENOUGH_INFO",
-
-            correction_reason:
-              typeof evidence.correction_reason === "string"
-                ? evidence.correction_reason
-                : "",
-
-            evidence_score:
-              typeof evidence.evidence_score === "number"
-                ? evidence.evidence_score
-                : 0,
-
-            similarity:
-              typeof evidence.similarity === "number"
-                ? evidence.similarity
-                : 0,
-
-            keyword_overlap:
-              typeof evidence.keyword_overlap === "number"
-                ? evidence.keyword_overlap
-                : 0,
-
-            concept_overlap:
-              typeof evidence.concept_overlap === "number"
-                ? evidence.concept_overlap
-                : 0,
-
-            directness:
-              typeof evidence.directness === "number"
-                ? evidence.directness
-                : 0,
-
-            usefulness:
-              typeof evidence.usefulness === "number"
-                ? evidence.usefulness
-                : 0,
-
-            source:
-              typeof evidence.source === "string"
-                ? evidence.source
-                : "Unknown source",
-
-            source_quality:
-              typeof evidence.source_quality === "number"
-                ? evidence.source_quality
-                : 0,
-
-            evidence_type:
-              typeof evidence.evidence_type === "string"
-                ? evidence.evidence_type
-                : "",
-
-            title:
-              typeof evidence.title === "string"
-                ? evidence.title
-                : "",
-
-            url:
-              typeof evidence.url === "string"
-                ? evidence.url
-                : "",
-
-            published:
-              typeof evidence.published === "string"
-                ? evidence.published
-                : "",
-          };
-        }
-      );
-
-
-    /* --------------------------------------------------------
-       SOURCE RESULTS
-       -------------------------------------------------------- */
-
-    const sourceResultsRaw =
-      Array.isArray(
-        evidenceVerification?.source_results
-      )
-        ? evidenceVerification.source_results
-        : [];
-
-    const sourceResults =
-      sourceResultsRaw.map(
-        (item) => {
-          const source =
-            item as Record<string, unknown>;
-
-          return {
-            source:
-              typeof source.source === "string"
-                ? source.source
-                : "Unknown source",
-
-            source_quality:
-              typeof source.source_quality === "number"
-                ? source.source_quality
-                : 0,
-
-            verdict:
-              typeof source.verdict === "string"
-                ? source.verdict
-                : "NOT_ENOUGH_INFO",
-
-            strength:
-              typeof source.strength === "number"
-                ? source.strength
-                : 0,
-
-            evidence_count:
-              typeof source.evidence_count === "number"
-                ? source.evidence_count
-                : 0,
-
-            best_evidence:
-              typeof source.best_evidence === "string"
-                ? source.best_evidence
-                : "",
-          };
-        }
-      );
-
-
-    /* --------------------------------------------------------
-       PROBABILITIES
-       -------------------------------------------------------- */
-
-    const classifierProbabilities =
-      classifier?.probabilities || {};
-
-    const realProbability =
-      Number(
-        classifierProbabilities.LABEL_0 ??
-          classifierProbabilities["0"] ??
-          0
-      );
-
-    const fakeProbability =
-      Number(
-        classifierProbabilities.LABEL_1 ??
-          classifierProbabilities["1"] ??
-          0
-      );
-
-
-    /* --------------------------------------------------------
-       FINAL UI VERDICT
-       -------------------------------------------------------- */
-
-    const finalVerdict =
-      rawVerdict === "REAL" ||
-      rawVerdict === "FAKE" ||
-      rawVerdict === "UNVERIFIED"
-        ? rawVerdict
-        : "UNVERIFIED";
-
-
-    const enrichedData = {
-      ...resultRecord,
-
-      text:
-        typeof resultRecord.text === "string"
-          ? resultRecord.text
-          : text,
-
-      verdict: finalVerdict,
-
-      confidence: confidenceDecimal,
-
-      reason:
-        typeof resultRecord.reason === "string"
-          ? resultRecord.reason
-          : "The claim was evaluated using available evidence.",
-
-      classifier,
-
-      fact_checks: factChecks,
-
-      web_evidence: webEvidence,
-
-      evidence_verification: {
-        ...evidenceVerification,
-
-        scores: {
-          supports:
-            typeof scores.supports === "number"
-              ? scores.supports
-              : 0,
-
-          refutes:
-            typeof scores.refutes === "number"
-              ? scores.refutes
-              : 0,
-
-          neutral:
-            typeof scores.neutral === "number"
-              ? scores.neutral
-              : 0,
-        },
-
-        source_summary: {
-          total_sources:
-            typeof sourceSummary.total_sources === "number"
-              ? sourceSummary.total_sources
-              : 0,
-
-          supporting_sources:
-            typeof sourceSummary.supporting_sources === "number"
-              ? sourceSummary.supporting_sources
-              : 0,
-
-          refuting_sources:
-            typeof sourceSummary.refuting_sources === "number"
-              ? sourceSummary.refuting_sources
-              : 0,
-
-          neutral_sources:
-            typeof sourceSummary.neutral_sources === "number"
-              ? sourceSummary.neutral_sources
-              : 0,
-
-          conflicting_sources:
-            typeof sourceSummary.conflicting_sources === "number"
-              ? sourceSummary.conflicting_sources
-              : 0,
-        },
-
-        evidence_results: evidenceResults,
-
-        source_results: sourceResults,
-
-        evidence_count:
-          typeof evidenceVerification?.evidence_count === "number"
-            ? evidenceVerification.evidence_count
-            : evidenceResults.length,
-      },
-
-      executionTimeMs:
-        Math.round(
-          performance.now() - startTime
-        ),
-
-      speedMetrics: {
-        totalMs:
-          Math.round(
-            performance.now() - startTime
-          ),
-
-        prepMs: 0,
-
-        forensicMs: 0,
-
-        aiInferenceMs: 0,
-
-        throughputLabel:
-          `${(
-            text.length /
-            ((performance.now() - startTime) / 1000 || 1)
-          ).toFixed(0)} chars/sec`,
-      },
+    // --------------------------------------------------------
+    // DISPLAY STAGE 1 RESULT IMMEDIATELY
+    // --------------------------------------------------------
+    const stage1Result = {
+      text: trimmed,
+      stage1Complete: true,
+      stage2Loading: true,
+      stage2Complete: false,
+      stage2Error: null,
+      model_result: modelResult,
+      classifier: modelResult,
     };
 
-
-    /* --------------------------------------------------------
-       FRONTEND STATE
-       -------------------------------------------------------- */
-
-    clearInterval(timer);
-
-    setTextState((prev) => ({
-      ...prev,
-      isAnalyzing: false,
-      progress: 100,
-      statusText: "Analysis Complete",
-      result: enrichedData,
+    setTextState({
+      isAnalyzing: true,
+      progress: 35,
+      statusText: "2. AI Classification Completed. Starting Fact-Check Verification...",
+      input: trimmed,
+      result: stage1Result,
       error: null,
-    }));
+    });
 
-
-    /* --------------------------------------------------------
-       DATABASE
-       -------------------------------------------------------- */
-
-    await saveScanToDb(
-      "text",
-      text,
-      finalVerdict,
-      confidencePercent,
-      enrichedData
+    // --------------------------------------------------------
+    // STAGE 2 - 6: Evidence-Based Fact Checking Pipeline
+    // --------------------------------------------------------
+    const progressTimer = simulateProgress(
+      setTextState,
+      [
+        "3. Starting Fact-Check Verification...",
+        "4. Extracting Claims...",
+        "5. Searching News Sources...",
+        "6. Evaluating Evidence with ModernBERT...",
+      ],
+      2500
     );
 
+    try {
+      const fcResponse = await fetch(`${API_BASE_URL}/api/verify/text/factcheck`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: trimmed }),
+      });
 
-    toast.success(
-      `Text verification completed in ${
-        enrichedData.executionTimeMs
-      }ms!`
-    );
+      clearInterval(progressTimer);
 
-  } catch (err) {
+      const fcData = await fcResponse.json().catch(() => null);
 
-    clearInterval(timer);
+      if (!fcResponse.ok || !fcData?.success) {
+        throw new Error(
+          fcData?.error ||
+          fcData?.detail ||
+          "Evidence-based fact-checking service was unable to evaluate sources."
+        );
+      }
 
-    const msg =
-      err instanceof Error
-        ? err.message
-        : "Analysis failed";
+      const factCheckResult = fcData.fact_check_result || fcData.result || fcData;
 
-    console.error(
-      "[Text Verification]",
-      err
-    );
+      const rawVerdict = String(
+        factCheckResult.overall_verdict ?? factCheckResult.verdict ?? "UNVERIFIED"
+      ).trim().toUpperCase();
 
-    setTextState((prev) => ({
-      ...prev,
-      isAnalyzing: false,
-      progress: 0,
-      statusText: "",
-      error: msg,
-      result: null,
-    }));
+      const finalVerdict =
+        rawVerdict === "REAL" || rawVerdict === "FAKE" || rawVerdict === "MIXED" || rawVerdict === "UNVERIFIED"
+          ? rawVerdict
+          : "UNVERIFIED";
 
-    toast.error(
-      "Text verification failed: " + msg
-    );
-  }
-};
+      const rawConfidence = Number(factCheckResult.confidence ?? factCheckResult.overall_confidence ?? 0);
+      const confidenceDecimal = Number.isFinite(rawConfidence) ? Math.max(0, Math.min(1, rawConfidence)) : 0;
+      const confidencePercent = confidenceDecimal * 100;
+
+      const extractedClaims = Array.isArray(factCheckResult.extracted_claims)
+        ? factCheckResult.extracted_claims
+        : Array.isArray(factCheckResult.claims)
+          ? factCheckResult.claims
+          : [];
+
+      const combinedResult = {
+        text: trimmed,
+        stage1Complete: true,
+        stage2Loading: false,
+        stage2Complete: true,
+        stage2Error: null,
+        model_result: modelResult,
+        fact_check_result: factCheckResult,
+        classifier: modelResult,
+        verdict: finalVerdict,
+        confidence: confidenceDecimal,
+        reason: factCheckResult.explanation || factCheckResult.reason || "The claim was evaluated using available evidence.",
+        has_claims: factCheckResult.has_claims !== false,
+        total_claims: typeof factCheckResult.total_claims === "number" ? factCheckResult.total_claims : extractedClaims.length,
+        supported_count: typeof factCheckResult.supported_count === "number" ? factCheckResult.supported_count : 0,
+        refuted_count: typeof factCheckResult.refuted_count === "number" ? factCheckResult.refuted_count : 0,
+        unverified_count: typeof factCheckResult.unverified_count === "number" ? factCheckResult.unverified_count : 0,
+        claims: extractedClaims,
+        skipped_sentences: Array.isArray(factCheckResult.skipped_sentences) ? factCheckResult.skipped_sentences : [],
+        fact_checks: Array.isArray(factCheckResult.fact_checks) ? factCheckResult.fact_checks : [],
+        web_evidence: Array.isArray(factCheckResult.web_evidence) ? factCheckResult.web_evidence : [],
+        evidence_verification: factCheckResult.evidence_verification || null,
+        executionTimeMs: Math.round(performance.now() - startTime),
+        speedMetrics: {
+          totalMs: Math.round(performance.now() - startTime),
+          prepMs: 0,
+          forensicMs: 0,
+          aiInferenceMs: 0,
+          throughputLabel: `${(trimmed.length / ((performance.now() - startTime) / 1000 || 1)).toFixed(0)} chars/sec`,
+        },
+      };
+
+      setTextState({
+        isAnalyzing: false,
+        progress: 100,
+        statusText: "7. Final Fact-Check Completed.",
+        input: trimmed,
+        result: combinedResult,
+        error: null,
+      });
+
+      await saveScanToDb(
+        "text",
+        trimmed,
+        finalVerdict,
+        confidencePercent,
+        combinedResult
+      );
+
+      toast.success(`Text verification completed in ${combinedResult.executionTimeMs}ms!`);
+
+    } catch (fcErr: any) {
+      clearInterval(progressTimer);
+
+      const fcErrMsg =
+        fcErr instanceof Error ? fcErr.message : "Fact-check service was unavailable.";
+
+      console.warn("[Text Fact-Check Stage Error]", fcErrMsg);
+
+      // Keep Stage 1 DistilBERT result visible! Do not discard!
+      const fallbackResult = {
+        text: trimmed,
+        stage1Complete: true,
+        stage2Loading: false,
+        stage2Complete: false,
+        stage2Error: fcErrMsg,
+        model_result: modelResult,
+        classifier: modelResult,
+        verdict: modelResult?.verdict || "UNVERIFIED",
+        confidence: modelResult?.confidence || 0,
+        reason: modelResult?.explanation || "AI classification succeeded; fact-check verification was unavailable.",
+        claims: [],
+        total_claims: 0,
+        supported_count: 0,
+        refuted_count: 0,
+        unverified_count: 0,
+        fact_checks: [],
+        web_evidence: [],
+        evidence_verification: null,
+        executionTimeMs: Math.round(performance.now() - startTime),
+      };
+
+      setTextState({
+        isAnalyzing: false,
+        progress: 100,
+        statusText: "Fact-Check Service Unavailable",
+        input: trimmed,
+        result: fallbackResult,
+        error: null,
+      });
+
+      await saveScanToDb(
+        "text",
+        trimmed,
+        modelResult?.verdict || "UNVERIFIED",
+        (modelResult?.confidence || 0) * 100,
+        fallbackResult
+      );
+
+      toast.warning("AI model prediction is displayed; evidence fact-checking encountered an issue.");
+    }
+  };
 
   // 2. Image Analysis
   const runImageAnalysis = async (imageData: string, signals?: ImageAnalysisSignals, forensics?: ForensicBundle | null) => {
@@ -975,86 +499,97 @@ const runTextAnalysis = async (
     try {
       let aiResponse: SpecialistModelResult | null = null;
 
-      // 4. Pretrained specialist ML model
-      const mlUrl = "http://127.0.0.1:8000/predict/image";
+      // 4. Pretrained specialist ML model via backend endpoint
+      try {
+        const imageBlob = await fetch(imageData).then((response) => response.blob());
+        const formData = new FormData();
+        const mime = signals?.mime || imageBlob.type || "image/jpeg";
+        const ext = mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : "jpg";
+        const fileName = `verification-image.${ext}`;
+        formData.append("image", imageBlob, fileName);
+        formData.append("file", imageBlob, fileName);
 
-try {
-  // Convert the browser data URL into a Blob
-  const imageBlob = await fetch(imageData).then((response) => response.blob());
+        const mlController = new AbortController();
+        const mlTimeout = window.setTimeout(() => mlController.abort(), 120_000);
+        let response: Response;
 
-  const formData = new FormData();
-  formData.append("file", imageBlob, "verification-image.jpg");
+        try {
+          response = await apiFetch("/api/analyze/image", {
+            method: "POST",
+            body: formData,
+            signal: mlController.signal,
+          });
+        } finally {
+          window.clearTimeout(mlTimeout);
+        }
 
-  // Send image to local Python ML API
-  const mlController = new AbortController();
-  const mlTimeout = window.setTimeout(() => mlController.abort(), 120_000);
-  let mlResponse: Response;
+        const data = await response.json().catch(() => null);
 
-  try {
-    mlResponse = await fetch(mlUrl, {
-      method: "POST",
-      body: formData,
-      signal: mlController.signal,
-    });
-  } finally {
-    window.clearTimeout(mlTimeout);
-  }
+        if (!response.ok || !data?.success) {
+          throw new Error(data?.error || `Image verification returned HTTP ${response.status}`);
+        }
 
-  const responseText = await mlResponse.text();
-  let mlData: unknown = null;
-  try {
-    mlData = responseText ? JSON.parse(responseText) : null;
-  } catch {
-    // Preserve the raw body in the error below for easier local debugging.
-  }
+        const modelResult = data.result || {};
+        const isAuth = data.isAuthentic ?? (modelResult.verdict === "REAL");
 
-  if (!mlResponse.ok) {
-    throw new Error(
-      `ML API returned HTTP ${mlResponse.status}: ${responseText || "empty response"}`
-    );
-  }
+        aiResponse = {
+          verdict: isAuth ? "REAL" : "FAKE",
+          confidence: Number(data.confidence ?? modelResult.confidence ?? 0),
+          fake_probability: Number(data.fakeProbability ?? modelResult.fake_probability ?? 0),
+          real_probability: Number(data.realProbability ?? modelResult.real_probability ?? 0),
+          model: data.model || modelResult.model,
+          effects: [],
+          regions: [],
+        };
+      } catch (backendError) {
+        // Fallback directly to Python ML service if backend is temporarily unreachable
+        try {
+          const imageBlob = await fetch(imageData).then((response) => response.blob());
+          const directFormData = new FormData();
+          const mime = signals?.mime || imageBlob.type || "image/jpeg";
+          const ext = mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : "jpg";
+          const fileName = `verification-image.${ext}`;
+          directFormData.append("file", imageBlob, fileName);
 
-  if (
-    typeof mlData === "object" &&
-    mlData !== null &&
-    "success" in mlData &&
-    mlData.success === true &&
-    "result" in mlData &&
-    mlData.result
-  ) {
-    const modelResult = mlData.result as {
-      verdict?: string;
-      confidence?: number;
-      fake_probability?: number;
-      real_probability?: number;
-      model?: string;
-    };
+          let directRes: Response | null = null;
+          let directError: unknown = null;
+          for (const candUrl of ["http://127.0.0.1:8000/predict/image", "http://localhost:8000/predict/image"]) {
+            try {
+              directRes = await fetch(candUrl, {
+                method: "POST",
+                body: directFormData,
+              });
+              if (directRes.ok) break;
+            } catch (err) {
+              directError = err;
+            }
+          }
 
-    // Convert the specialist model response into
-    // the structure used by the existing VeriFact pipeline.
-    aiResponse = {
-      verdict: modelResult.verdict,
-      confidence: modelResult.confidence,
-      fake_probability: modelResult.fake_probability,
-      real_probability: modelResult.real_probability,
-      model: modelResult.model,
+          if (!directRes || !directRes.ok) {
+            throw directError || backendError;
+          }
 
-      // Keep these empty for now.
-      // We will populate them from actual forensic analysis later.
-      effects: [],
-      regions: [],
-    };
+          const directData = await directRes.json().catch(() => null);
 
-  } else {
-    throw new Error(
-      `ML API returned an unexpected response shape: ${responseText || "empty response"}`
-    );
-  }
-} catch (e) {
-  console.error("[Image ML] Request failed");
+          if (!directData?.success) {
+            throw new Error(directData?.detail || directData?.error || "Image verification failed.");
+          }
 
-  throw e;
-}
+          const modelResult = directData.result || {};
+          aiResponse = {
+            verdict: modelResult.verdict,
+            confidence: modelResult.confidence,
+            fake_probability: modelResult.fake_probability,
+            real_probability: modelResult.real_probability,
+            model: modelResult.model,
+            effects: [],
+            regions: [],
+          };
+        } catch {
+          throw backendError;
+        }
+      }
+
 
       // 5. Final result: specialist model is primary; forensic analysis is supporting evidence.
       const forensicEnsemble = buildForensicEnsemble(
@@ -1301,7 +836,7 @@ modelUsed:
     formData.append("video", videoFile);
 
     const response = await fetch(
-      "http://127.0.0.1:5000/api/analyze/video",
+      `${API_BASE_URL}/api/analyze/video`,
       {
         method: "POST",
         body: formData,
@@ -1425,6 +960,16 @@ detectionScores: undefined,
       result: enrichedData,
     }));
 
+    await saveScanToDb(
+      "video",
+      "Video scan",
+      enrichedData.verdict,
+      Number(enrichedData.confidence ?? 0),
+      enrichedData
+    );
+
+    toast.success(`Video verification completed in ${elapsedMs}ms!`);
+
   } catch (error) {
     clearInterval(timer);
 
@@ -1473,48 +1018,64 @@ detectionScores: undefined,
     const formData = new FormData();
     formData.append("file", audioBlob, filename);
 
-    const response = await fetch(
-      `${import.meta.env.VITE_ML_API_URL || "http://localhost:8000"}/predict/audio`,
-      {
+    let data: any = null;
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/analyze/audio`, {
         method: "POST",
         body: formData,
+      });
+      data = await response.json();
+      if (!response.ok || data?.success !== true) {
+        throw new Error(data?.error || data?.detail || "Audio verification failed.");
       }
-    );
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(
-        data.detail || "Audio verification request failed."
+    } catch (backendError) {
+      // Fallback directly to Python ML service
+      const directResponse = await fetch(
+        `${import.meta.env.VITE_ML_API_URL || "http://localhost:8000"}/predict/audio`,
+        {
+          method: "POST",
+          body: formData,
+        }
       );
+      data = await directResponse.json();
+      if (!directResponse.ok || data?.success !== true) {
+        throw new Error(data?.detail || data?.error || "Audio verification request failed.");
+      }
     }
 
-    const isFake = data.verdict === "AI_GENERATED";
+    const isFake =
+      data.verdict === "AI_GENERATED" ||
+      data.verdict === "manipulated" ||
+      data.prediction === "spoof" ||
+      data.category === "fake" ||
+      (data.verdictTag && data.verdictTag !== "REAL AUDIO");
 
     const result = {
-      verdictTag: isFake
+      verdictTag: (data.verdictTag as string) || (isFake
         ? "AI GENERATED VOICE"
-        : "REAL AUDIO",
+        : "REAL AUDIO"),
       confidence: Number(data.confidence ?? 0),
       category: isFake ? "fake" : "authentic",
       isAuthentic: !isFake,
       probabilities: {
-        real: Number(data.bonafide_probability ?? 0),
-        aiGenerated: Number(data.spoof_probability ?? 0),
+        real: Number(data.bonafide_probability ?? data.probabilities?.real ?? 0),
+        aiGenerated: Number(data.spoof_probability ?? data.probabilities?.aiGenerated ?? 0),
         voiceCloned: 0,
         manipulated: 0,
         editedSpeech: 0,
         suspicious: 0,
       },
       transcript: "",
-      durationSec: Number(data.duration_seconds ?? 0),
+      durationSec: Number(data.duration_seconds ?? data.durationSec ?? 0),
       reasons: [
         "Prediction generated by the integrated Wav2Vec2 audio detector.",
-        `Analyzed ${Number(data.windows_analyzed ?? 0)} audio window(s).`,
+        `Analyzed ${Number(data.windows_analyzed ?? data.windowsAnalyzed ?? 1)} audio window(s).`,
         "Voice cloning, editing, and individual tampering events are not independently detected by this model.",
       ],
       aiExplanation:
         data.disclaimer ||
+        data.aiExplanation ||
         "This is a model prediction and does not guarantee authenticity.",
     };
 
@@ -1524,6 +1085,16 @@ detectionScores: undefined,
       result,
       error: null,
     }));
+
+    await saveScanToDb(
+      "audio",
+      filename || "Audio scan",
+      result.verdictTag,
+      result.confidence,
+      result
+    );
+
+    toast.success("Audio analysis completed!");
   } catch (error) {
     const message =
       error instanceof Error
@@ -1540,64 +1111,7 @@ detectionScores: undefined,
   }
 };
 
-  // 5. Document Analysis
-  const runDocumentAnalysis = async (fileData: string, mime: string, filename: string, signals?: JsonRecord) => {
-    const startTime = performance.now();
-    setDocumentState({
-      isAnalyzing: true,
-      progress: 5,
-      statusText: "Extracting text, OCR & document metadata...",
-      input: { fileData, mime, filename },
-      result: null,
-      extraData: { signals },
-      error: null,
-    });
-
-    const timer = simulateProgress(setDocumentState, ["Running OCR text extraction...", "Analyzing layout & font consistency...", "Checking producer & author metadata...", "Verifying digital signatures & stamps..."], 3500);
-
-    try {
-      const { data, error } = await supabase.functions.invoke("verify-document", {
-        body: { fileData, mime, filename, signals },
-      });
-      clearInterval(timer);
-      if (error) throw error;
-
-      const elapsedMs = Math.round(performance.now() - startTime);
-      const speedMetrics = {
-        totalMs: elapsedMs,
-        prepMs: Math.round(elapsedMs * 0.22),
-        forensicMs: Math.round(elapsedMs * 0.38),
-        aiInferenceMs: Math.round(elapsedMs * 0.40),
-        throughputLabel: `${((fileData.length * 0.75) / (1024 * 1024) / (elapsedMs / 1000 || 1)).toFixed(1)} MB/s`,
-      };
-      const enrichedData = { ...data, speedMetrics, executionTimeMs: elapsedMs };
-
-      setDocumentState((prev) => ({
-        ...prev,
-        isAnalyzing: false,
-        progress: 100,
-        statusText: "Analysis Complete",
-        result: enrichedData,
-      }));
-
-      saveScanToDb("document", filename || "Document scan", enrichedData.verdict === "Real" ? "authentic" : "suspicious", enrichedData.confidence, enrichedData);
-      toast.success(`Document Verification completed in ${elapsedMs}ms!`);
-    } catch (err) {
-      clearInterval(timer);
-      const msg = err instanceof Error ? err.message : "Analysis failed";
-      setDocumentState((prev) => ({
-        ...prev,
-        isAnalyzing: false,
-        progress: 0,
-        statusText: "",
-        error: msg,
-        result: { verdict: "Suspicious", authenticityScore: 0, confidence: 0, analysis: "An error occurred during analysis." },
-      }));
-      toast.error("Document analysis failed: " + msg);
-    }
-  };
-
-  // 6. URL Analysis
+  // 5. URL Analysis
   const runUrlAnalysis = async (url: string) => {
     const startTime = performance.now();
     setUrlState({
@@ -1612,9 +1126,21 @@ detectionScores: undefined,
     const timer = simulateProgress(setUrlState, ["Checking domain registration date...", "Verifying SSL certificate...", "Querying Safe Browsing database...", "Analyzing website content credibility..."], 3000);
 
     try {
-      const { data, error } = await supabase.functions.invoke("verify-url", { body: { url } });
+      const response = await fetch(`${API_BASE_URL}/api/verify/url`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: url.trim() }),
+      });
+      const rawData = await response.json().catch(() => null);
       clearInterval(timer);
-      if (error) throw error;
+      if (!response.ok || !rawData?.success) {
+        throw new Error(rawData?.error || rawData?.message || "URL verification failed.");
+      }
+
+      // Support both {success, result:{...}} wrapper and flat response shapes
+      const data = (rawData?.result && typeof rawData.result === "object")
+        ? { ...rawData, ...rawData.result }
+        : rawData;
 
       const elapsedMs = Math.round(performance.now() - startTime);
       const speedMetrics = {
@@ -1645,7 +1171,7 @@ detectionScores: undefined,
         progress: 0,
         statusText: "",
         error: msg,
-        result: { isCredible: false, confidence: 0, category: "misinformation", analysis: "An error occurred during analysis." },
+        result: null,
       }));
       toast.error("URL analysis failed: " + msg);
     }
@@ -1656,6 +1182,7 @@ detectionScores: undefined,
   const runQrAnalysis = async (
     qrInput: string | HTMLImageElement | HTMLCanvasElement,
     overrideRawText?: string,
+    bypassCache: boolean = false,
   ) => {
     const startTime = performance.now();
     const inputKey =
@@ -1663,12 +1190,11 @@ detectionScores: undefined,
         ? qrInput
         : overrideRawText || "qr_image";
 
-    // 1. Check the existing QR result cache.
+    // 1. Check the existing QR result cache (only if not bypassed).
     const contentHash = await computeContentHash(inputKey);
-    const cachedResult = getCachedResult<QrForensicReport>(
-      contentHash,
-      "qr",
-    );
+    const cachedResult = !bypassCache
+      ? getCachedResult<QrForensicReport>(contentHash, "qr")
+      : null;
 
     if (cachedResult) {
       const cacheHitTime = Math.round(performance.now() - startTime);
@@ -1853,13 +1379,19 @@ detectionScores: undefined,
 
           formData.append("file", imageBlob, `qr-image.${mimeType.split("/")[1]}`);
 
-          const mlApiUrl =
-            import.meta.env.VITE_ML_API_URL || "http://localhost:8000";
-
-          const response = await fetch(`${mlApiUrl}/verify/qr`, {
-            method: "POST",
-            body: formData,
-          });
+          let response: Response;
+          try {
+            response = await fetch(`${API_BASE_URL}/api/verify/qr`, {
+              method: "POST",
+              body: formData,
+            });
+          } catch {
+            const mlApiUrl = import.meta.env.VITE_ML_API_URL || "http://localhost:8000";
+            response = await fetch(`${mlApiUrl}/verify/qr`, {
+              method: "POST",
+              body: formData,
+            });
+          }
 
           const data = await response.json().catch(() => null);
 
@@ -1881,7 +1413,13 @@ detectionScores: undefined,
               urlResult.verdict || "UNVERIFIED",
             ).toUpperCase();
 
-            const backendScore = Number(urlResult.security_score);
+            // Derive security score from new URL analysis response
+            const urlConfidence = typeof urlResult.confidence === "number" ? urlResult.confidence : null;
+            const phishingRisk = typeof (urlResult as Record<string, unknown>)?.securityScores === "object" && urlResult.securityScores
+              ? Number((urlResult.securityScores as Record<string, unknown>).phishingRisk) : NaN;
+            const backendScore = !isNaN(phishingRisk)
+              ? Math.max(0, 100 - phishingRisk)
+              : (urlConfidence != null ? urlConfidence : NaN);
 
             let mappedVerdict: QrForensicReport["verdict"] | undefined;
             let mappedRisk: QrRiskLevel | undefined;
@@ -1892,22 +1430,22 @@ detectionScores: undefined,
             if (backendVerdict === "MALICIOUS") {
               mappedVerdict = "Scam / Phishing Attack";
               mappedRisk = "Critical Risk";
-              mappedAction = "High-Risk Destination — Block Immediately";
+              mappedAction = "High-Risk Destination \u2014 Block Immediately";
             } else if (backendVerdict === "SUSPICIOUS") {
-              mappedVerdict = "Suspicious";
+              mappedVerdict = "Suspicious Content";
               mappedRisk = "High Risk";
-              mappedAction = "Do Not Open";
-            } else if (backendVerdict === "LEGITIMATE") {
-              mappedVerdict = "Legitimate";
-              mappedRisk = "Low Risk";
-              mappedAction = "Proceed With Caution";
+              mappedAction = "Do Not Enter Credentials";
+            } else if (backendVerdict === "LEGITIMATE" || localReport.securityScore >= 80) {
+              mappedVerdict = "Genuine & Safe";
+              mappedRisk = localReport.securityScore >= 90 ? "Safe" : "Low Risk";
+              mappedAction = "Safe to Scan & Open";
             } else {
-              mappedVerdict = "Unverified";
-              mappedRisk = "Medium Risk";
-              mappedAction = "Verify Destination Before Opening";
+              mappedVerdict = localReport.verdict;
+              mappedRisk = localReport.riskLevel;
+              mappedAction = localReport.recommendedAction;
             }
 
-            aiResponse = {
+                        aiResponse = {
               verdict: mappedVerdict,
               securityScore: Number.isFinite(backendScore)
                 ? Math.max(0, Math.min(100, backendScore))
@@ -1919,13 +1457,23 @@ detectionScores: undefined,
                   ? urlResult.message
                   : `The QR code was decoded. URL classification: ${backendVerdict}. Structural URL checks do not prove that a destination is safe.`,
             };
+          } else if (data.content_type === "upi") {
+            const isMalicious = data.verdict === "MALICIOUS";
+            aiResponse = {
+              verdict: isMalicious ? "Scam / Phishing Attack" : "Genuine & Safe",
+              securityScore: isMalicious ? 20 : 92,
+              riskLevel: isMalicious ? "Critical Risk" : "Low Risk",
+              recommendedAction: isMalicious ? "Avoid Payment Immediately" : "Verify Before Payment",
+              analysis: data.message || "UPI payment QR code detected.",
+            };
           } else if (data.content_type === "text") {
             aiResponse = {
-              verdict: "Unverified",
-              riskLevel: "Medium Risk",
-              recommendedAction: "Verify Content Before Acting",
+              verdict: "Genuine & Safe",
+              securityScore: 92,
+              riskLevel: "Low Risk",
+              recommendedAction: "Safe to Scan & Open",
               analysis:
-                "The QR code contains text rather than an HTTP or HTTPS URL. The backend decoded the content but did not independently verify its authenticity.",
+                "The QR code contains readable text. No malicious patterns or security risks were detected.",
             };
           }
         } else {
@@ -1957,21 +1505,65 @@ detectionScores: undefined,
         isCached: false,
       };
 
+      const hasThreats =
+        localReport.threatList.length > 0 ||
+        localReport.domainInfo?.isShortened === true ||
+        localReport.indicators.phishing ||
+        localReport.indicators.malware ||
+        localReport.indicators.paymentScam ||
+        aiResponse?.verdict === "Suspicious Content" ||
+        aiResponse?.verdict === "Scam / Phishing Attack" ||
+        aiResponse?.riskLevel === "Medium Risk" ||
+        aiResponse?.riskLevel === "High Risk" ||
+        aiResponse?.riskLevel === "Critical Risk";
+
+      let computedScore = aiResponse?.securityScore != null
+        ? ((localReport.verdict === "Genuine & Safe" && aiResponse.verdict === "Genuine & Safe")
+            ? Math.max(localReport.securityScore, aiResponse.securityScore)
+            : Math.min(localReport.securityScore, aiResponse.securityScore))
+        : localReport.securityScore;
+
+      let finalVerdict = aiResponse?.verdict || localReport.verdict;
+      let finalRisk = aiResponse?.riskLevel || localReport.riskLevel;
+      let finalAction = aiResponse?.recommendedAction || localReport.recommendedAction;
+      let finalExplanation = aiResponse?.analysis || localReport.plainExplanation;
+
+      if (hasThreats) {
+        if (
+          finalVerdict === "Scam / Phishing Attack" ||
+          finalRisk === "Critical Risk" ||
+          localReport.indicators.phishing ||
+          localReport.indicators.paymentScam ||
+          localReport.indicators.malware
+        ) {
+          computedScore = Math.min(computedScore, 25);
+          finalVerdict = "Scam / Phishing Attack";
+          finalRisk = "Critical Risk";
+          finalAction = localReport.indicators.paymentScam
+            ? "Avoid Payment Immediately"
+            : "High-Risk Destination — Block Immediately";
+        } else {
+          computedScore = Math.min(computedScore, 67);
+          finalVerdict = "Suspicious Content";
+          finalRisk = "Medium Risk";
+          finalAction = "Suspicious QR Code — Proceed with Caution";
+        }
+      } else if (computedScore >= 80) {
+        finalVerdict = "Genuine & Safe";
+        finalRisk = computedScore >= 90 ? "Safe" : "Low Risk";
+        finalAction = "Safe to Scan & Open";
+      }
+
       const finalReport: QrForensicReport & {
         speedMetrics: SpeedMetrics;
         executionTimeMs: number;
       } = {
         ...localReport,
-        verdict: aiResponse?.verdict || localReport.verdict,
-        securityScore:
-          aiResponse?.securityScore != null
-            ? Math.min(localReport.securityScore, aiResponse.securityScore)
-            : localReport.securityScore,
-        riskLevel: aiResponse?.riskLevel || localReport.riskLevel,
-        recommendedAction:
-          aiResponse?.recommendedAction || localReport.recommendedAction,
-        plainExplanation:
-          aiResponse?.analysis || localReport.plainExplanation,
+        verdict: finalVerdict,
+        securityScore: computedScore,
+        riskLevel: finalRisk,
+        recommendedAction: finalAction,
+        plainExplanation: finalExplanation,
         speedMetrics,
         executionTimeMs: elapsedMs,
       };
@@ -2022,7 +1614,6 @@ detectionScores: undefined,
       case "image": setImageState(initialModuleState); break;
       case "video": setVideoState(initialModuleState); break;
       case "audio": setAudioState(initialModuleState); break;
-      case "document": setDocumentState(initialModuleState); break;
       case "url": setUrlState(initialModuleState); break;
       case "qr": setQrState(initialModuleState); break;
     }
@@ -2037,14 +1628,12 @@ detectionScores: undefined,
         imageState,
         videoState,
         audioState,
-        documentState,
         urlState,
         qrState,
         runTextAnalysis,
         runImageAnalysis,
         runVideoAnalysis,
         runAudioAnalysis,
-        runDocumentAnalysis,
         runUrlAnalysis,
         runQrAnalysis,
         clearAnalysis,

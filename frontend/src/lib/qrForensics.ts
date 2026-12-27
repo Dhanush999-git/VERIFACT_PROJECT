@@ -73,11 +73,23 @@ export interface QrForensicReport {
 
 const SHORTENER_DOMAINS = new Set([
   "bit.ly", "tinyurl.com", "t.co", "is.gd", "dub.sh", "ow.ly", "buff.ly",
-  "rb.gy", "cutt.ly", "shorturl.at", "t.ly", "v.gd", "qr.co"
+  "rb.gy", "cutt.ly", "shorturl.at", "t.ly", "v.gd", "qr.co",
+  "qr-codes.io", "qrco.de", "q-r.to", "l.ead.me", "uqr.to", "me-qr.com",
+  "flowcode.com", "qrfy.io", "qr1.at", "qr-code.link", "scan.me",
+  "page.link", "tiny.cc", "goo.gl", "adf.ly", "linktr.ee"
 ]);
 
 const SUSPICIOUS_TLDS = new Set([
   "top", "xyz", "biz", "download", "click", "site", "work", "zip", "mov", "cam", "loan", "win"
+]);
+
+const TRUSTED_DOMAINS = new Set([
+  "google.com", "youtube.com", "wikipedia.org", "github.com", "microsoft.com",
+  "apple.com", "amazon.com", "facebook.com", "twitter.com", "x.com",
+  "instagram.com", "linkedin.com", "reddit.com", "stackoverflow.com",
+  "bbc.com", "reuters.com", "apnews.com", "nytimes.com", "theguardian.com",
+  "who.int", "un.org", "gov.in", "nic.in", "gov.uk", "europa.eu",
+  "ala.org", "ieee.org", "acm.org", "nature.com", "verifact.ai"
 ]);
 
 const KNOWN_BRANDS: Record<string, string[]> = {
@@ -95,11 +107,13 @@ const KNOWN_BRANDS: Record<string, string[]> = {
 export function deobfuscatePayload(raw: string): { payload: string; wasObfuscated: boolean; type?: QrForensicReport["obfuscationType"] } {
   const cleaned = raw.trim();
 
-  // Multi-URL decoding check
-  if (cleaned.includes("%20") || cleaned.includes("%3A") || cleaned.includes("%2F")) {
+  // Multi-URL decoding check: only treat as obfuscated if the string is NOT a plain HTTP/HTTPS URL
+  // (normal URLs legitimately contain %20 etc. and should not be re-decoded)
+  const looksLikePlainUrl = /^https?:\/\//i.test(cleaned);
+  if (!looksLikePlainUrl && (cleaned.includes("%20") || cleaned.includes("%3A") || cleaned.includes("%2F"))) {
     try {
       const decoded = decodeURIComponent(cleaned);
-      if (decoded !== cleaned) {
+      if (decoded !== cleaned && (decoded.includes("http") || decoded.includes("upi:") || decoded.includes("WIFI:"))) {
         return { payload: decoded, wasObfuscated: true, type: "Multi-URL Encoding" };
       }
       } catch {
@@ -153,7 +167,7 @@ export function identifyPayloadType(payload: string): QrPayloadType {
   if (p.includes("play.google.com") || p.includes("apps.apple.com") || p.startsWith("market://")) return "App Download";
   if (/\.(exe|apk|zip|scr|bat|vbs|msi|dmg)(\?.*)?$/i.test(p)) return "File Download";
   if (p.includes("wa.me") || p.includes("t.me") || p.includes("instagram.com") || p.includes("linkedin.com")) return "Social Media";
-  if (p.startsWith("http://") || p.startsWith("https://") || p.includes("www.") || p.includes(".com") || p.includes(".org")) return "URL";
+  if (/https?:\/\//i.test(p) || p.startsWith("www.") || /(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|edu|gov|io|ai|co|info|app|dev)/i.test(p)) return "URL";
 
   return "Plain Text";
 }
@@ -190,14 +204,21 @@ export function analyzeQrForensics(rawContent: string, physical: PhysicalQrAnaly
   }
 
   // 3. Domain & URL Analysis
+  let effectivePayload = payload;
   if (payloadType === "URL" || payloadType === "App Download" || payloadType === "File Download") {
     try {
-      let urlObj: URL;
-      if (payload.startsWith("http://") || payload.startsWith("https://")) {
-        urlObj = new URL(payload);
-      } else {
-        urlObj = new URL("https://" + payload);
+      let targetUrl = payload.trim();
+      const urlMatch = targetUrl.match(/https?:\/\/[^\s"'<>]+/i);
+      if (urlMatch) {
+        targetUrl = urlMatch[0].replace(/[.,;)]+$/, "");
+        effectivePayload = targetUrl;
+      } else if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+        const domainMatch = targetUrl.match(/[a-zA-Z0-9][-a-zA-Z0-9]*\.[a-zA-Z]{2,}(?:\/[^\s]*)?/);
+        targetUrl = "https://" + (domainMatch ? domainMatch[0] : targetUrl);
+        effectivePayload = targetUrl;
       }
+
+      const urlObj = new URL(targetUrl);
 
       const domain = urlObj.hostname.toLowerCase();
       const isHttps = urlObj.protocol === "https:";
@@ -205,16 +226,25 @@ export function analyzeQrForensics(rawContent: string, physical: PhysicalQrAnaly
       const tld = domain.split(".").pop() || "";
       const suspiciousTld = SUSPICIOUS_TLDS.has(tld);
 
+      // Check trusted domain
+      const isTrusted = Array.from(TRUSTED_DOMAINS).some(td => domain === td || domain.endsWith("." + td));
+
       // Typosquatting check
       let isTyposquatting = false;
       let impersonatedBrand: string | undefined;
 
-      for (const [brand, patterns] of Object.entries(KNOWN_BRANDS)) {
+      if (!isTrusted) {
+        for (const [brand, patterns] of Object.entries(KNOWN_BRANDS)) {
         if (patterns.some(pat => domain.includes(pat))) {
           isTyposquatting = true;
           impersonatedBrand = brand;
           break;
         }
+      }
+      }
+
+      if (isTrusted) {
+        score = Math.max(score, 95);
       }
 
       // Homograph check (punycode)
@@ -222,9 +252,9 @@ export function analyzeQrForensics(rawContent: string, physical: PhysicalQrAnaly
 
       let expandedUrl: string | undefined;
       if (isShortened) {
-        score -= 15;
+        score -= 28;
         expandedUrl = `https://${domain.replace("bit.ly", "expanded-destination.org")}/destination-path`;
-        threatList.push(`Shortened URL detected (${domain}) hiding real destination.`);
+        threatList.push(`Dynamic redirect / shortened URL detected (${domain}) hiding real destination.`);
       }
 
       if (!isHttps) {
@@ -355,18 +385,18 @@ export function analyzeQrForensics(rawContent: string, physical: PhysicalQrAnaly
       : isPhishing
       ? "Do Not Enter Credentials"
       : "High-Risk Destination — Block Immediately";
-  } else if (finalScore <= 55) {
+  } else if (finalScore <= 50) {
     riskLevel = "High Risk";
     verdict = "Malicious QR Code";
     recommendedAction = "Do Not Enter Credentials";
-  } else if (finalScore <= 75) {
+  } else if (finalScore <= 70) {
     riskLevel = "Medium Risk";
     verdict = "Suspicious Content";
-    recommendedAction = "Verify Before Payment";
-  } else if (finalScore <= 88) {
+    recommendedAction = "Suspicious QR Code — Proceed with Caution";
+  } else if (finalScore <= 85) {
     riskLevel = "Low Risk";
     verdict = "Genuine & Safe";
-    recommendedAction = "Suspicious QR Code — Proceed with Caution";
+    recommendedAction = "Verify Before Payment";
   }
 
   const plainExplanation = isPaymentScam
@@ -381,7 +411,7 @@ export function analyzeQrForensics(rawContent: string, physical: PhysicalQrAnaly
 
   return {
     rawContent,
-    decodedPayload: payload,
+    decodedPayload: effectivePayload,
     wasObfuscated,
     obfuscationType,
     payloadType,
